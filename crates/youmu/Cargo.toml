@@ -1,0 +1,16 @@
+[package]
+name = "youmu"
+version = "0.1.0"
+edition = "2024"
+description = "Youmu — Fast manual & hybrid-auto two-track mixing CLI powered by UUZ (0 MB ML, pure Rust)"
+
+[[bin]]
+name = "youmu"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuz = { path = "../.." }
+uuz-saa = { path = "../uuz-saa" }
