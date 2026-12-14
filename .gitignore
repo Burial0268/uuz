@@ -1,0 +1,9 @@
+/target
+/artifacts
+/models/*.onnx
+/models/*.csv
+/models/*.bin
+/models/*.ckpt
+*.flac
+__pycache__/
+*.py[cod]

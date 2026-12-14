@@ -1,0 +1,50 @@
+[workspace]
+members = [
+    ".",
+    "crates/uuz-saa",
+    "crates/youmu",
+]
+resolver = "2"
+
+[package]
+name = "uuz"
+version = "0.1.0"
+edition = "2024"
+description = "UUZ: Resource-Efficient Music Automixing via Structural Audio Analysis, Hybrid Evolutionary Optimization, and Non-Neural Knowledge Distillation"
+
+[lib]
+name = "uuz"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uuz"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+uuz-saa = { path = "crates/uuz-saa" }
+rustfft = "6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+signalsmith-stretch = "0.1.3"
+symphonia = { version = "0.5", default-features = false, features = [
+    "mp3",
+    "aac",
+    "alac",
+    "flac",
+    "vorbis",
+    "pcm",
+    "isomp4",
+    "ogg",
+    "wav",
+] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.uuz-saa]
+opt-level = 2
+
+[profile.test]
+opt-level = 2
