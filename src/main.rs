@@ -1,0 +1,837 @@
+//! `uuz` CLI — Research Workbench & Benchmark Runner.
+//!
+//! Supported subcommands:
+//! - `build-manifest`   Scan an audio directory and emit a stratified artist-disjoint JSON manifest.
+//! - `analyze-track`    Decode and analyze a single audio track with `uuz-saa`, printing or saving JSON.
+//! - `dump-nkd-dataset` Collect real-render `J_uuz` teacher labels for offline NKD distillation.
+//! - `paper-bench` / `compare-simple` Run same-budget multi-method benchmarks and export blind WAVs.
+//! - `run-all` / `stage0` / `stage2` Run Stage 0/1 space census, coverage gates, and Stage 2 GA studies.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+
+use uuz::alice::compact::{CompactFitnessMode, build_compact_space};
+use uuz::alice::fitness::{ProxyWeights, ProxyWeightsV6, evaluate_uuz_fitness_v6};
+use uuz::alice::nkd::{NkdDatasetRow, NkdStudentModel, extract_virtual_features};
+use uuz::alice::search::{DeterministicRng, GaParams};
+use uuz::patchouli::corpus::{
+    CorpusManifest, PairManifestEntry, build_pilot_corpus, load_manifest_pairs,
+};
+use uuz::patchouli::report::{run_simple_comparison, run_stage0_and_stage1, run_stage2_benchmark};
+use uuz::reimu::renderer::{ContextPolicy, OutputFormat, render_candidate};
+use uuz::reimu::resample::{decode_audio_file, to_mono};
+use uuz::reimu::types::AutoMixConfig;
+use uuz::sakuya::beat_plan::{MIX_STABILITY, PLACE_STABILITY};
+use uuz::satori::analyze_pcm_interleaved;
+use uuz::yukari::folia::fold_ratio;
+use uuz::yukari::genome::{PairPlanningContext, RecipeKind};
+
+struct CliArgs {
+    command: String,
+    budget_b: usize,
+    num_seeds: usize,
+    out_dir: PathBuf,
+    manifest: Option<PathBuf>,
+    scan_dir: Option<PathBuf>,
+    audio_file: Option<PathBuf>,
+    num_pairs: usize,
+    export_blind: bool,
+    ga_pop: usize,
+    fitness: Option<String>,
+    nkd_model: PathBuf,
+}
+
+fn parse_args() -> Result<CliArgs> {
+    let args: Vec<String> = std::env::args().collect();
+    let command = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "run-all".to_string());
+    let mut budget_b = 64usize;
+    let mut num_seeds = 10usize;
+    let mut out_dir = PathBuf::from("artifacts/pilot_run");
+    let mut manifest = None;
+    let mut scan_dir = None;
+    let mut audio_file = None;
+    let mut num_pairs = 16usize;
+    let mut export_blind = false;
+    let mut ga_pop = 32usize;
+    let mut fitness = None;
+    let mut nkd_model = PathBuf::from("models/uuz_nkd_student.json");
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--budget" => {
+                i += 1;
+                budget_b = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("missing --budget"))?
+                    .parse()?;
+            }
+            "--seeds" => {
+                i += 1;
+                num_seeds = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("missing --seeds"))?
+                    .parse()?;
+            }
+            "--out" => {
+                i += 1;
+                out_dir = PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("missing --out"))?,
+                );
+            }
+            "--manifest" => {
+                i += 1;
+                manifest = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("missing --manifest"))?,
+                ));
+            }
+            "--dir" => {
+                i += 1;
+                scan_dir = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("missing --dir"))?,
+                ));
+            }
+            "--audio" => {
+                i += 1;
+                audio_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("missing --audio"))?,
+                ));
+            }
+            "--pairs" => {
+                i += 1;
+                num_pairs = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("missing --pairs"))?
+                    .parse()?;
+            }
+            "--pop" => {
+                i += 1;
+                ga_pop = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("missing --pop"))?
+                    .parse()?;
+            }
+            "--fitness" => {
+                i += 1;
+                fitness = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("missing --fitness"))?
+                        .clone(),
+                );
+            }
+            "--nkd-model" => {
+                i += 1;
+                nkd_model = PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("missing --nkd-model"))?,
+                );
+            }
+            "--export-blind" => {
+                export_blind = true;
+            }
+            other => bail!("unknown argument: {other}"),
+        }
+        i += 1;
+    }
+
+    Ok(CliArgs {
+        command,
+        budget_b,
+        num_seeds,
+        out_dir,
+        manifest,
+        scan_dir,
+        audio_file,
+        num_pairs,
+        export_blind,
+        ga_pop,
+        fitness,
+        nkd_model,
+    })
+}
+
+fn build_stratified_manifest(dir: &PathBuf, target_pairs: usize, out_dir: &PathBuf) -> Result<()> {
+    let mut by_stem: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "flac" | "mp3" | "wav" | "ogg" | "m4a") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        // Prefer lossless FLAC over MP3 when both exist for the same track.
+        match by_stem.get(&stem) {
+            Some(prev)
+                if prev
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("flac")) => {}
+            _ => {
+                by_stem.insert(stem, path);
+            }
+        }
+    }
+
+    let paths: Vec<PathBuf> = by_stem.into_values().collect();
+    println!(
+        "Scanning and analyzing {} unique audio tracks in {}...",
+        paths.len(),
+        dir.display()
+    );
+
+    #[derive(Clone)]
+    struct TrackMeta {
+        path: PathBuf,
+        stem: String,
+        artist: String,
+        duration: f32,
+        tail_bpm: Option<(f64, f32)>,
+        head_bpm: Option<(f64, f32)>,
+        vocal_ratio: f32,
+        outro_type: String,
+    }
+
+    let t0 = std::time::Instant::now();
+    // Analyze in bounded batches of 6 threads to keep peak RAM modest on large hi-res FLACs.
+    let mut metas: Vec<TrackMeta> = Vec::new();
+    for chunk in paths.chunks(6) {
+        let batch: Vec<Option<TrackMeta>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|path| {
+                    scope.spawn(move || -> Option<TrackMeta> {
+                        let dec = decode_audio_file(path).ok()?;
+                        let mono = to_mono(&dec.samples, dec.channels);
+                        let dur = mono.len() as f32 / dec.sample_rate as f32;
+                        if dur < 45.0 {
+                            return None;
+                        }
+                        let an = analyze_pcm_interleaved(
+                            &dec.samples,
+                            dec.sample_rate,
+                            dec.channels,
+                            dur,
+                            true,
+                        );
+                        let stem = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let artist = stem
+                            .split(" - ")
+                            .next()
+                            .unwrap_or(&stem)
+                            .trim()
+                            .to_lowercase();
+                        let tail_bpm = an
+                            .bpm
+                            .as_ref()
+                            .and_then(|b| b.tail.as_ref())
+                            .filter(|r| r.period > 0.0)
+                            .map(|r| (60.0 / f64::from(r.period), r.stability));
+                        let head_bpm = an
+                            .bpm
+                            .as_ref()
+                            .and_then(|b| b.head.as_ref())
+                            .filter(|r| r.period > 0.0)
+                            .map(|r| (60.0 / f64::from(r.period), r.stability));
+                        let vocal_ratio = an.vocal_activity.as_ref().map_or(0.0, |v| {
+                            if v.risk.is_empty() {
+                                0.0
+                            } else {
+                                v.risk.iter().filter(|&&r| r >= 0.55).count() as f32
+                                    / v.risk.len() as f32
+                            }
+                        });
+                        let outro_type = an
+                            .outro
+                            .as_ref()
+                            .map_or_else(|| "none".to_string(), |o| o.outro_type.clone());
+                        Some(TrackMeta {
+                            path: path.clone(),
+                            stem,
+                            artist,
+                            duration: dur,
+                            tail_bpm,
+                            head_bpm,
+                            vocal_ratio,
+                            outro_type,
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        metas.extend(batch.into_iter().flatten());
+    }
+    println!(
+        "Analyzed {} valid tracks (>=45s) in {:.1} s",
+        metas.len(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    // Build stratified, artist-disjoint, distinct-track pairs across 5 real-world strata.
+    let mut used_tracks: HashSet<usize> = HashSet::new();
+    let mut used_artists: HashSet<String> = HashSet::new();
+    let mut selected: Vec<PairManifestEntry> = Vec::new();
+
+    let mut pick_stratum =
+        |stratum: &str, quota: usize, pred: &dyn Fn(&TrackMeta, &TrackMeta) -> Option<f64>| {
+            let mut cands: Vec<(f64, usize, usize)> = Vec::new();
+            for i in 0..metas.len() {
+                if used_tracks.contains(&i) {
+                    continue;
+                }
+                for j in 0..metas.len() {
+                    if i == j || used_tracks.contains(&j) || metas[i].artist == metas[j].artist {
+                        continue;
+                    }
+                    if let Some(score) = pred(&metas[i], &metas[j]) {
+                        cands.push((score, i, j));
+                    }
+                }
+            }
+            cands.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let mut added = 0usize;
+            for (_, i, j) in cands {
+                if added >= quota || selected.len() >= target_pairs {
+                    break;
+                }
+                if used_tracks.contains(&i) || used_tracks.contains(&j) {
+                    continue;
+                }
+                // Prefer fresh artists when possible.
+                if used_artists.contains(&metas[i].artist)
+                    && used_artists.contains(&metas[j].artist)
+                {
+                    continue;
+                }
+                used_tracks.insert(i);
+                used_tracks.insert(j);
+                used_artists.insert(metas[i].artist.clone());
+                used_artists.insert(metas[j].artist.clone());
+                added += 1;
+                let pid = format!("real_{:02}_{}", selected.len() + 1, stratum);
+                println!(
+                    "  {pid:<32} | {} ({:.0}s, {:?}, voc={:.0}%, outro={}) -> {} ({:.0}s, {:?}, voc={:.0}%)",
+                    metas[i].stem,
+                    metas[i].duration,
+                    metas[i]
+                        .tail_bpm
+                        .map(|(b, s)| (b.round() as i32, (s * 100.0).round() as i32)),
+                    metas[i].vocal_ratio * 100.0,
+                    metas[i].outro_type,
+                    metas[j].stem,
+                    metas[j].duration,
+                    metas[j]
+                        .head_bpm
+                        .map(|(b, s)| (b.round() as i32, (s * 100.0).round() as i32)),
+                    metas[j].vocal_ratio * 100.0,
+                );
+                selected.push(PairManifestEntry {
+                    pair_id: pid,
+                    stratum: stratum.to_string(),
+                    artist_family: format!("{}__to__{}", metas[i].artist, metas[j].artist),
+                    split: if selected.len().is_multiple_of(2) {
+                        "tuning".to_string()
+                    } else {
+                        "holdout".to_string()
+                    },
+                    track_a_path: metas[i].path.clone(),
+                    track_b_path: metas[j].path.clone(),
+                });
+            }
+        };
+
+    // 1. Close-tempo BeatMix (|fold - 1| <= 0.03, both steady >= MIX_STABILITY)
+    pick_stratum("beatmix_close", 4, &|a, b| {
+        let ((ba, sa), (bb, sb)) = (a.tail_bpm?, b.head_bpm?);
+        if sa < MIX_STABILITY || sb < MIX_STABILITY {
+            return None;
+        }
+        let dev = (fold_ratio(bb / ba) - 1.0).abs();
+        (dev <= 0.03).then_some(dev)
+    });
+    // 2. Wide-glide BeatMix (0.03 < |fold - 1| <= 0.075, both steady >= MIX_STABILITY)
+    pick_stratum("beatmix_wide", 3, &|a, b| {
+        let ((ba, sa), (bb, sb)) = (a.tail_bpm?, b.head_bpm?);
+        if sa < MIX_STABILITY || sb < MIX_STABILITY {
+            return None;
+        }
+        let dev = (fold_ratio(bb / ba) - 1.0).abs();
+        (dev > 0.03 && dev <= 0.075).then_some((dev - 0.055).abs())
+    });
+    // 3. Vocal-rich Pop transitions (real music vocal_ratio >= 0.04 on both sides)
+    pick_stratum("vocal_pop", 3, &|a, b| {
+        if a.vocal_ratio < 0.04 || b.vocal_ratio < 0.04 {
+            return None;
+        }
+        Some(-(a.vocal_ratio + b.vocal_ratio) as f64)
+    });
+    // 4. Tempo-gap Blend (both >= PLACE_STABILITY, |fold - 1| > 0.12)
+    pick_stratum("tempo_gap", 3, &|a, b| {
+        let ((ba, sa), (bb, sb)) = (a.tail_bpm?, b.head_bpm?);
+        if sa < PLACE_STABILITY || sb < PLACE_STABILITY {
+            return None;
+        }
+        let dev = (fold_ratio(bb / ba) - 1.0).abs();
+        (dev > 0.12).then_some(-dev)
+    });
+    // 5. Fallback / unsteady / gridless / acoustic / fade-out
+    pick_stratum("fallback_or_fade", 3, &|a, b| {
+        let unsteady = a.tail_bpm.is_none_or(|(_, s)| s < MIX_STABILITY)
+            || b.head_bpm.is_none_or(|(_, s)| s < MIX_STABILITY);
+        let fade =
+            a.outro_type == "fadeOut" || a.outro_type == "reverbTail" || a.outro_type == "hard";
+        (unsteady || fade).then_some(if unsteady { 0.0 } else { 1.0 })
+    });
+
+    std::fs::create_dir_all(out_dir)?;
+    let manifest_path = out_dir.join("manifest.json");
+    let manifest = CorpusManifest {
+        version: "real_stratified_v1".to_string(),
+        pairs: selected,
+    };
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    println!(
+        "\nWrote {} stratified real-music pairs to {}",
+        manifest.pairs.len(),
+        manifest_path.display()
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = parse_args()?;
+    if cli.command == "build-manifest" {
+        let dir = cli
+            .scan_dir
+            .ok_or_else(|| anyhow::anyhow!("build-manifest requires --dir <audio_dir>"))?;
+        return build_stratified_manifest(&dir, cli.num_pairs, &cli.out_dir);
+    }
+    if cli.command == "analyze-track" {
+        let audio_path = cli
+            .audio_file
+            .ok_or_else(|| anyhow::anyhow!("analyze-track requires --audio <audio_file>"))?;
+        let dec = decode_audio_file(&audio_path)?;
+        let frames = dec.samples.len() / dec.channels.max(1);
+        let dur = frames as f32 / dec.sample_rate as f32;
+        let analysis =
+            analyze_pcm_interleaved(&dec.samples, dec.sample_rate, dec.channels, dur, true);
+        let json = serde_json::to_string(&analysis)?;
+        if cli.out_dir != Path::new("artifacts/pilot_run") {
+            if let Some(parent) = cli.out_dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&cli.out_dir, json)?;
+        } else {
+            println!("{json}");
+        }
+        return Ok(());
+    }
+    let format = OutputFormat::default();
+    let config = AutoMixConfig::default();
+    let weights = ProxyWeights::default();
+    let ga_params = GaParams {
+        population: cli.ga_pop,
+        ..GaParams::default()
+    };
+
+    println!("=== UUZ AutoMix Framework (marisa) ===");
+    println!(
+        "Command: {} | Budget B={} | Seeds={} | Pop={} | Out={}",
+        cli.command,
+        cli.budget_b,
+        cli.num_seeds,
+        ga_params.population,
+        cli.out_dir.display()
+    );
+
+    let t_load = std::time::Instant::now();
+    let pairs = match &cli.manifest {
+        Some(path) => {
+            println!(
+                "Loading real audio corpus from manifest: {}",
+                path.display()
+            );
+            load_manifest_pairs(path, format)?
+        }
+        None => {
+            println!(
+                "Synthesizing & analyzing 12-pair stratified pilot corpus (48 kHz stereo ref)..."
+            );
+            build_pilot_corpus(format)?
+        }
+    };
+    println!(
+        "Prepared {} pairs (shared analysis + format conversion) in {:.2} s\n",
+        pairs.len(),
+        t_load.elapsed().as_secs_f64()
+    );
+
+    if cli.command == "dump-nkd-dataset" {
+        let mut split_by_pair: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(mpath) = &cli.manifest
+            && let Ok(text) = std::fs::read_to_string(mpath)
+            && let Ok(m) = serde_json::from_str::<CorpusManifest>(&text)
+        {
+            for e in m.pairs {
+                split_by_pair.insert(e.pair_id, e.split);
+            }
+        }
+        let samples_per_pair = cli.budget_b.max(16);
+        let w6 = ProxyWeightsV6::default();
+        let policy = ContextPolicy {
+            keep_pcm: false,
+            render_isolated_decks: true,
+            ..ContextPolicy::default()
+        };
+        println!(
+            "Collecting NKD Teacher-Student dataset ({} pairs x ~{} candidates via J_uuz)...",
+            pairs.len(),
+            samples_per_pair
+        );
+        let t_d = std::time::Instant::now();
+        let config_ref = &config;
+        let all_rows: Vec<NkdDatasetRow> = std::thread::scope(|scope| {
+            let handles: Vec<_> = pairs
+                .iter()
+                .enumerate()
+                .map(|(pidx, pair)| {
+                    let split = split_by_pair
+                        .get(&pair.pair_id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if pidx % 2 == 0 { "tuning" } else { "holdout" }.to_string()
+                        });
+                    scope.spawn(move || {
+                        let ctx = PairPlanningContext::build(
+                            config_ref,
+                            &pair.analysis_a,
+                            &pair.analysis_b,
+                        );
+                        let (compact, _) = build_compact_space(&ctx);
+                        let mut rng =
+                            DeterministicRng::new(2026_1214 ^ (pidx as u64 * 6364136223846793005));
+                        // Stratified across recipes so Teacher labels cover BeatMix/Plateau/Blend/Handoff/RingOut.
+                        let mut by_recipe: BTreeMap<RecipeKind, Vec<_>> = BTreeMap::new();
+                        for c in compact.values() {
+                            by_recipe.entry(c.genome.recipe()).or_default().push(c);
+                        }
+                        let mut picked = Vec::with_capacity(samples_per_pair);
+                        let mut seen = HashSet::new();
+                        let per_recipe = (samples_per_pair / by_recipe.len().max(1)).max(4);
+                        for group in by_recipe.values_mut() {
+                            rng.shuffle(group);
+                            for c in group.iter().take(per_recipe) {
+                                if seen.insert(c.canonical_key.clone()) {
+                                    picked.push(*c);
+                                }
+                            }
+                        }
+                        if picked.len() < samples_per_pair {
+                            let mut rest: Vec<_> = compact
+                                .values()
+                                .filter(|c| !seen.contains(&c.canonical_key))
+                                .collect();
+                            rng.shuffle(&mut rest);
+                            for c in rest.into_iter().take(samples_per_pair - picked.len()) {
+                                picked.push(c);
+                            }
+                        }
+                        let mut rows = Vec::with_capacity(picked.len());
+                        for c in picked {
+                            let feats = extract_virtual_features(
+                                &c.plan,
+                                &c.pair_score,
+                                &pair.analysis_a,
+                                &pair.analysis_b,
+                                ctx.effective_end,
+                            );
+                            let rendered = render_candidate(pair, &c.plan, format, policy);
+                            let bd = evaluate_uuz_fitness_v6(
+                                &rendered.plan_snapshot,
+                                &c.pair_score,
+                                &rendered.metrics,
+                                &rendered.status,
+                                &w6,
+                            );
+                            rows.push(NkdDatasetRow {
+                                pair_id: pair.pair_id.clone(),
+                                stratum: pair.stratum.clone(),
+                                split: split.clone(),
+                                canonical_key: c.canonical_key.0.clone(),
+                                features: feats,
+                                teacher_j_uuz: bd.j_proxy,
+                                safety_passed: bd.safety_passed,
+                            });
+                        }
+                        rows
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        std::fs::create_dir_all(&cli.out_dir)?;
+        let out_path = cli.out_dir.join("nkd_dataset.jsonl");
+        let mut lines = String::new();
+        for row in &all_rows {
+            lines.push_str(&serde_json::to_string(row)?);
+            lines.push('\n');
+        }
+        std::fs::write(&out_path, lines)?;
+        println!(
+            "Wrote {} NKD teacher-student rows to {} in {:.2} s",
+            all_rows.len(),
+            out_path.display(),
+            t_d.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
+    if cli.command == "compare-simple" || cli.command == "paper-bench" {
+        let mode = match cli.fitness.as_deref() {
+            Some("v2") => CompactFitnessMode::ProxyV2,
+            Some("v3") => CompactFitnessMode::DspV3,
+            Some("v4") => CompactFitnessMode::DspV4,
+            Some("v5") => CompactFitnessMode::DspV5,
+            Some("v6") | Some("uuz") => CompactFitnessMode::UuzV6,
+            Some(other) => bail!("unknown --fitness mode: {other} (expected v2|v3|v4|v5|v6)"),
+            None => {
+                if cli.command == "paper-bench" {
+                    CompactFitnessMode::UuzV6
+                } else {
+                    CompactFitnessMode::ProxyV2
+                }
+            }
+        };
+        let nkd_student = NkdStudentModel::load_or_default(&cli.nkd_model);
+        println!(
+            "NKD Student Runtime: {} (trees={}, train_split={}, blend_tree={:.2})",
+            nkd_student.version,
+            nkd_student.trees.len(),
+            nkd_student.train_split,
+            nkd_student.blend_tree_weight
+        );
+        let seeds: Vec<u64> = (0..cli.num_seeds)
+            .map(|i| 2026_1214_u64 + i as u64 * 7919)
+            .collect();
+        let t_s = std::time::Instant::now();
+        let rep = run_simple_comparison(
+            &pairs,
+            &config,
+            cli.budget_b,
+            &seeds,
+            mode,
+            &nkd_student,
+            &cli.out_dir,
+        )?;
+        println!(
+            "--- {} Benchmark ({:?}, Mean Compact Space N={:.0}, Budget B={}, Seeds={}) ---",
+            cli.command,
+            mode,
+            rep.mean_compact_space_n,
+            cli.budget_b,
+            seeds.len()
+        );
+        println!(
+            "{:<18} {:>5} {:>8} {:>7} {:>8} {:>8} {:>8} {:>7} {:>7} {:>6}",
+            "Method",
+            "Runs",
+            "J_fit",
+            "Std",
+            "PairSc",
+            "PlanMs",
+            "WallMs",
+            "BeatMs",
+            "LowCl",
+            "Sync%"
+        );
+        for s in &rep.method_summaries {
+            println!(
+                "{:<18} {:>5} {:>8.4} {:>7.4} {:>8.4} {:>8.2} {:>8.1} {:>7.2} {:>7.2} {:>5.0}%",
+                format!("{:?}", s.method),
+                s.runs,
+                s.mean_j_proxy_v2,
+                s.std_j_proxy_v2,
+                s.mean_pair_score,
+                s.mean_planning_ms,
+                s.mean_wall_ms,
+                s.mean_beat_phase_ms,
+                s.mean_low_clash_secs,
+                s.beat_synced_rate * 100.0,
+            );
+        }
+        println!(
+            "\nCompleted in {:.2} s | Exported {} blinded WAV clips to {}/ml_blind_clips/",
+            t_s.elapsed().as_secs_f64(),
+            rep.blind_clips.len(),
+            cli.out_dir.display()
+        );
+        return Ok(());
+    }
+
+    let (stage0, feasible_maps) =
+        run_stage0_and_stage1(&pairs, &config, &weights, cli.budget_b, Some(&cli.out_dir))?;
+
+    println!("--- Stage 0 & Stage 1: Baseline Snapshot, Space Census & Coverage Gate ---");
+    println!(
+        "{:<30} {:>6} {:>8} {:>8} {:>7} {:>7} {:>8} {:>7} {:>7}",
+        "Pair", "Cues", "Raw", "Valid", "Unique", "Dedup%", "1R(ms)", "Est(s)", "CovP/T"
+    );
+    for r in &stage0.pairs {
+        println!(
+            "{:<30} {:>2}x{:<3} {:>8} {:>8} {:>7} {:>6.1}% {:>8.1} {:>7.1} {:>3}/{:<3}",
+            r.pair_id,
+            r.census.outgoing_cues,
+            r.census.incoming_cues,
+            r.census.raw_combinations,
+            r.census.valid_genomes,
+            r.census.unique_canonical_phenotypes,
+            r.census.dedup_ratio * 100.0,
+            r.single_render_ms,
+            r.estimated_exhaustive_render_secs,
+            if r.census.covers_current_planner {
+                "Y"
+            } else {
+                "N"
+            },
+            if r.census.covers_time_crossfade {
+                "Y"
+            } else {
+                "N"
+            },
+        );
+    }
+    println!(
+        "\nStage 0 Gate: N <= B({}) on {}/{} pairs | N > B on {}/{} pairs",
+        cli.budget_b,
+        stage0.pairs_enumerable_within_budget,
+        stage0.pairs.len(),
+        stage0.pairs_exceeding_budget,
+        stage0.pairs.len()
+    );
+    println!(
+        "Stage 1 Gate: Covers CurrentPlanner={} | Covers TimeCrossfade={}\n",
+        stage0.all_cover_current_planner, stage0.all_cover_time_crossfade
+    );
+
+    if cli.command == "stage0" || cli.command == "stage1" {
+        println!(
+            "Saved Stage 0/1 JSON report to {}/stage0_stage1_report.json",
+            cli.out_dir.display()
+        );
+        return Ok(());
+    }
+
+    let seeds: Vec<u64> = (0..cli.num_seeds)
+        .map(|i| 2026_1214_u64 + i as u64 * 7919)
+        .collect();
+    println!(
+        "--- Stage 2: Fair Multi-Method Benchmark ({} seeds, budget B={}) ---",
+        seeds.len(),
+        cli.budget_b
+    );
+    let t_bench = std::time::Instant::now();
+    let (stage2, _runs) = run_stage2_benchmark(
+        &pairs,
+        &feasible_maps,
+        &config,
+        &weights,
+        &ga_params,
+        cli.budget_b,
+        &seeds,
+        Some(&cli.out_dir),
+        cli.export_blind,
+    )?;
+    println!(
+        "Completed Stage 2 benchmark in {:.2} s (cache entries={}, hit_rate={:.1}%)\n",
+        t_bench.elapsed().as_secs_f64(),
+        stage2.total_cache_entries,
+        stage2.overall_cache_hit_rate * 100.0
+    );
+
+    println!(
+        "{:<18} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "Method", "Runs", "Mean J", "Std J", "Median J", "Best J", "AvgRend", "Wall(ms)"
+    );
+    for m in &stage2.overall_by_method {
+        println!(
+            "{:<18} {:>6} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {:>9.1} {:>9.1}",
+            format!("{:?}", m.method),
+            m.runs,
+            m.mean_j_proxy,
+            m.std_j_proxy,
+            m.median_j_proxy,
+            m.best_j_proxy,
+            m.mean_unique_renders,
+            m.mean_wall_ms,
+        );
+    }
+
+    println!("\nPer-pair J_proxy comparison (lower is better):");
+    println!(
+        "{:<30} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "Pair", "N", "Time", "Planner", "Rand", "HillC", "GA-Un", "GA-Sd"
+    );
+    for ps in &stage2.pair_summaries {
+        let get = |m: uuz::alice::search::SearchMethod| -> String {
+            ps.methods
+                .iter()
+                .find(|x| x.method == m)
+                .map(|x| format!("{:.4}", x.mean_j_proxy))
+                .unwrap_or_else(|| "-".to_string())
+        };
+        println!(
+            "{:<30} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            ps.pair_id,
+            ps.feasible_unique_n,
+            get(uuz::alice::search::SearchMethod::TimeCrossfade),
+            get(uuz::alice::search::SearchMethod::CurrentPlanner),
+            get(uuz::alice::search::SearchMethod::UniformRandom),
+            get(uuz::alice::search::SearchMethod::LocalHillClimb),
+            get(uuz::alice::search::SearchMethod::GaUnseeded),
+            get(uuz::alice::search::SearchMethod::GaSeeded),
+        );
+    }
+
+    println!(
+        "\nArtifacts written to: {} (stage0_stage1_report.json, stage2_summary.json, stage2_runs.jsonl{})",
+        cli.out_dir.display(),
+        if cli.export_blind {
+            ", blind_package/"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
