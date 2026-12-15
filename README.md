@@ -43,14 +43,19 @@ uuz/
 │   ├── lib.rs                         # Crate root & integration tests
 │   └── main.rs                        # `uuz` research & benchmark CLI entrypoint
 ├── models/
-│   └── uuz_nkd_student.json           # Distilled pure-arithmetic Student (~38 KB, 0 neural weights)
+│   ├── uuz_nkd_student.json           # Default v6 ridge student
+│   └── uuz_nkd_student_v7.json        # Optional v7 continuity student
 ├── scripts/
+│   ├── blind_listen.py / .html        # Local A/B sampling, offline player and ballot scoring
 │   ├── distill_nkd_surrogate.py       # Offline artist-disjoint NKD trainer (tuning split only)
 │   ├── ml_blind_judge.py              # Strictly external Eval v2 blind WAV judge
 │   └── musdb_physical_audit.py        # Offline stereo/dynamics & MUSDB18-HQ ground-truth audit
 └── docs/
     ├── UUZ-Research-Direction.md      # Research direction & mathematical formulation
     ├── PAPER_BLUEPRINT.md             # Publication blueprint & experimental tables
+    ├── PAPER_EVIDENCE_LEDGER.md       # Claim boundaries and public evidence summary
+    ├── RELATED_WORK_AND_CLAIM_AUDIT.md # Related work and novelty-claim checks
+    ├── UUZ-RESEARCH-BRAINSTORM.md     # Resource-bounded research priorities
     ├── EVALUATION_PROTOCOL.md         # Zero-leakage independent evaluation firewall
     └── RESEARCH_LOG.md                # Full empirical progression & benchmark records
 ```
@@ -59,10 +64,11 @@ uuz/
 
 ## Quick Start
 
-### 1. Run Full Test Suite (46 unit & physical-invariant tests)
+### 1. Run the tests
 
 ```bash
 cargo test --workspace
+python -m unittest discover -s scripts
 ```
 
 ### 2. Build Release Binaries (`uuz` + `youmu`)
@@ -99,16 +105,38 @@ cargo build --workspace --release
 
 ### 5. Offline Non-Neural Knowledge Distillation (Tuning Split Only)
 
+Use a tuning-only manifest with at least two independent artist groups. Check artist, album and recording families before collecting teacher rows. With `--manifest`, the NumPy trainer holds out each connected group of artists in turn. Without it, validation leaves out one pair at a time.
+
 ```bash
 ./target/release/uuz dump-nkd-dataset \
-  --manifest artifacts/real_corpus/manifest.json \
+  --manifest artifacts/tuning/manifest.json \
   --budget 64 \
   --out artifacts/real_corpus/nkd_data
 
 python scripts/distill_nkd_surrogate.py \
   --dataset artifacts/real_corpus/nkd_data/nkd_dataset.jsonl \
+  --manifest artifacts/tuning/manifest.json \
   --out models/uuz_nkd_student.json
 ```
+
+#### Experimental v7 continuity objective
+
+From the workspace root, run `./target/release/youmu track_a.flac track_b.flac --fitness v7 --inspect` to try the bundled model. The default stays at v6. The library exposes `MarisaFramework::default().try_with_fitness(CompactFitnessMode::UuzV7, None)?`. Use `--nkd-model` or the optional path argument to load a matching student elsewhere.
+
+The new objective penalizes omitted audible introductions and endings, cuts through sustained phrases, and abrupt energy changes. It reuses the existing analysis and safety gates. The search evaluates CurrentPlanner within the render budget. At a budget of one, that plan is the only candidate. In `simple_runs.jsonl`, `fitness_version` identifies the objective in the historical `j_proxy_v2` field. The four `continuity_costs` follow the order above.
+
+To reproduce v7 training, use the same tuning manifest in both commands. The trainer compares direct regression with an additive model that keeps the four known costs exact. The bundled model uses the additive version. See [the research log](docs/RESEARCH_LOG.md) for validation and trade-offs.
+
+```bash
+./target/release/uuz dump-nkd-dataset --fitness v7 --budget 128 \
+  --manifest artifacts/tuning/manifest.json --out artifacts/v7/teacher
+python scripts/distill_nkd_surrogate.py \
+  --dataset artifacts/v7/teacher/nkd_dataset.jsonl \
+  --manifest artifacts/tuning/manifest.json --cv-report artifacts/v7/cv.json \
+  --out models/uuz_nkd_student_v7.json
+```
+
+For the benchmark and listening commands below, select `--fitness v7` and omit the explicit v6 model path to use the bundled v7 student. Freeze the search settings, model, source and manifest before evaluating new tracks.
 
 ### 6. Run Multi-Method Benchmark & Independent Blind Eval v2
 
@@ -117,7 +145,7 @@ python scripts/distill_nkd_surrogate.py \
   --manifest artifacts/real_corpus/manifest.json \
   --fitness v6 \
   --budget 8 \
-  --seeds 5 \
+  --seeds 11 \
   --nkd-model models/uuz_nkd_student.json \
   --out artifacts/real_corpus/uuz_v6_b8
 
@@ -130,9 +158,42 @@ python scripts/musdb_physical_audit.py audit-clips \
 
 ---
 
-## Real-Music Benchmark Snapshot (`uuz_v6_full`, 0 MB Neural Runtime)
+### 7. Randomized offline A/B listening
 
-Evaluated on 16 full-length artist-disjoint FLAC/MP3 pairs (8 `tuning` / 8 unseen `holdout`) × 5 seeds with independent length-invariant **Eval v2** blind WAV scoring (strictly firewall-isolated from optimizer and NKD teacher):
+Use Python 3.11+ and a library of `Artist - Title.flac` or `.mp3` files. Supply all previously used manifests via repeated `--previous` flags. The sampler filters filename credits and duplicate encodings. Review album credits, aliases and alternate recordings separately. Use `--exclude-artist` for additional exclusions. A pair count divisible by four gives exactly 20% repeat trials. Save the draw, model and search configuration before rendering.
+
+```bash
+python scripts/blind_listen.py sample --dir /path/to/music \
+  --previous artifacts/real_corpus/manifest.json --pairs 8 --out artifacts/study
+./target/release/uuz paper-bench --manifest artifacts/study/manifest.json \
+  --fitness v6 --budget 8 --seeds 11 --out artifacts/study/private
+python scripts/blind_listen.py pack --manifest artifacts/study/manifest.json \
+  --report artifacts/study/private/simple_comparison.json --out artifacts/study/session
+```
+
+Open only `session/listen/index.html` in the browser. Keep the adjacent `clips/` directory with it. The default comparison uses UUZ NKD-HEO and CurrentPlanner. Pass `--methods` with two method IDs to choose a different comparison before the experiment. Both sampling and packaging support `--seed`. The key and reports stay outside the player. After the listener downloads a completed ballot, run
+
+```bash
+python scripts/blind_listen.py score --key artifacts/study/session/key.json --answers /path/to/ballot.json
+```
+
+Each pair counts once. Reversed repeats measure agreement separately. Keep these results out of optimization.
+
+---
+
+## Research focus and current evidence
+
+The central research question is how to spend limited computation and real-render budget on candidates with greater musical relevance. The current priority is testing structure-aware genetic operators, followed by render allocation that adds value beyond the existing student and KNN-LCB mechanisms, quality-diversity archives, and interpretable multi-objective trade-offs. See the [research brainstorm](docs/UUZ-RESEARCH-BRAINSTORM.md) for the staged plan.
+
+A tuning-only `CompactGA` ablation compared numeric and structure-aware proposals on eight pairs, eleven fixed seeds, and `B = 16`. With an active `C = 2 ms` compute cap, mean rendered `J7` was 0.16478 for the numeric operator and 0.16244 for the structure-aware operator. The paired outcomes were 35 structure-aware wins, 40 ties, and 13 numeric wins. These are descriptive tuning-set proxy measurements. They do not establish listener preference or generalization. The [evidence ledger](docs/PAPER_EVIDENCE_LEDGER.md) records the run conditions and limitations.
+
+The full finite reference for that tuning set required 32,487 renderer attempts and about 56.6 minutes of offline rendering. This reference pass is charged separately from the per-search compute and render budgets. The follow-up reused its verified report. Raw listening materials, session mappings, and local audio are excluded from this repository. Small exploratory listening evidence does not demonstrate that UUZ sounds superior.
+
+---
+
+## Historical real-music benchmark (`uuz_v6_full`, before the measured phrase correction)
+
+This earlier v6 result used 16 full-length artist-disjoint audio pairs (8 tuning and 8 holdout) × 5 seeds with the automatic, length-invariant **Eval v2** waveform judge, isolated from the optimizer and NKD teacher. Eval v2 measures signal proxies and does not provide human-preference labels. The result predates the measured-phrase correction and is retained as historical context.
 
 | Method | `B = 4` All / Hold ↑ | `B = 8` All / Hold ↑ | `B = 16` All / Hold ↑ | `B = 16` `TexOp` ↑ | `B = 16` `Warp` ↓ | `B = 16` `LowCl` ↓ | vs `CurrentPlanner` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
