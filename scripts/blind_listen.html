@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>转场盲听 · A/B</title>
+<style>
+    :root {
+        --ink: #153e38;
+        --muted: #596e69;
+        --line: #d5dfda;
+        --accent: #106954;
+        --lime: #dcfa99;
+        font: 15px/1.55 "Segoe UI", "Microsoft YaHei", sans-serif;
+        color: var(--ink);
+        background: #f4f6f1;
+        font-variant-numeric: tabular-nums;
+    }
+    * { box-sizing: border-box }
+    body { margin: 0 auto; width: min(90%, 780px); padding: clamp(20px, 6vh, 72px) 0 }
+    h1, h2, p { margin: 0 }
+    h1 { font-size: 22px; letter-spacing: .04em }
+    h2 { font-size: clamp(18px, 4vw, 22px) }
+    svg { width: 20px; height: 20px; vertical-align: middle; flex: none }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+    small, footer, summary { color: var(--muted); font-size: 13px }
+    button, textarea { font: inherit; color: inherit; background: white; border: 1px solid var(--line); border-radius: 10px }
+    button { cursor: pointer; padding: 10px 16px; font-weight: 600; min-height: 44px }
+    button:disabled { opacity: .52; cursor: default }
+    button:enabled:hover { border-color: currentColor }
+    :focus-visible { outline: 3px solid #d39634; outline-offset: 3px }
+    kbd { font: 12px/1.5 Consolas, monospace; opacity: .78; border: 1px solid; border-radius: 4px; padding: 0 5px }
+    #steps { display: flex; gap: 5px; margin: 8px 0 16px }
+    #steps button { flex: 1; padding: 8px 0; background: none; border: none; min-height: 24px }
+    #steps button::after { display: block; content: ""; height: 5px; border-radius: 4px; background: #cedad4 }
+    #steps button.done::after { background: var(--accent) }
+    #steps button[aria-current=true]::after, #steps button:hover::after { background: #d28b32 }
+    main { border-radius: 22px; background: white; box-shadow: 0 12px 36px #183e3810 }
+    section { padding: clamp(18px, 4vw, 32px) }
+    .player {
+        color: white; background: #123f38;
+        background-image: repeating-radial-gradient(circle at 92% -20%, transparent 0 11px, #dcfa9910 12px, transparent 13px);
+        border-radius: 22px 22px 0 0;
+    }
+    .player small { color: #d0dedb }
+    .player strong { font-size: 17px }
+    .compare, #votes { display: grid; gap: 12px; margin: 20px 0; grid-auto-columns: 1fr; grid-auto-flow: column }
+    .player button { border-color: #ffffff50; background-color: #ffffff09 }
+    .compare button { font-size: 23px; height: 78px; display: flex; align-items: center; justify-content: center; gap: 12px }
+    .compare button[aria-pressed=true] { background: var(--lime); color: var(--ink) }
+    .compare span { font-size: 14px; font-weight: 400 }
+    .player input { min-width: 0; flex: 1; margin: 0; cursor: pointer; accent-color: var(--lime) }
+    .controls { margin-top: 18px; justify-content: center }
+    .controls button { padding: 8px 18px; font-size: 14px }
+    #warning { color: #ffe1a6; text-align: center; margin-top: 12px }
+    #votes button { height: 56px }
+    #votes button[aria-pressed=true] { color: white; border-color: var(--accent); background: var(--accent) }
+    #votes kbd { margin-left: 6px }
+    summary { cursor: pointer; padding: 4px 0 }
+    fieldset { margin: 12px 0; padding: 0; border: none }
+    legend { font-size: 14px; font-weight: 600; padding: 0 }
+    label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; padding: 6px 12px 0 0; font-size: 14px }
+    label input { margin: 0; accent-color: var(--accent) }
+    textarea { width: 100%; resize: vertical; padding: 10px }
+    .nav { margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--line) }
+    #next { background: var(--ink); color: white }
+    #next.complete { color: var(--ink); background: var(--lime); border-color: var(--ink) }
+    footer { margin-top: 20px; text-align: center }
+    @media (max-width: 560px) {
+        body { width: 94% }
+        .compare, #votes { gap: 7px }
+        .compare button, .controls button, #votes button { padding: 8px; font-size: 14px }
+        kbd, footer { display: none }
+        .row { gap: 6px; flex-wrap: wrap }
+        #save { order: 3; width: 100%; text-align: center; margin-top: 6px }
+    }
+</style>
+<header class="row">
+    <div class="row">
+        <svg viewBox="0 0 32 32" style="width:32px;height:32px" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 14v5m6-10v15M15 3v26M21 7v18m6-13v8"/>
+        </svg>
+        <h1>转场盲听</h1>
+    </div>
+    <span id="progress" aria-live="polite"></span>
+</header>
+<nav id="steps" aria-label="跳到指定组"></nav>
+<main>
+    <section class="player" aria-label="音频比较">
+        <div class="row"><strong id="position"></strong><small>点击 A 或 B 播放，切换时保留进度</small></div>
+        <div class="compare">
+            <button id="a">A <span></span></button>
+            <button id="b">B <span></span></button>
+        </div>
+        <div class="row">
+            <time id="elapsed"></time>
+            <input id="seek" type="range" min="0" step="0.05" aria-label="播放进度">
+            <time id="duration"></time>
+        </div>
+        <div class="row controls">
+            <button id="replay">从头听 <kbd>R</kbd></button>
+            <button id="toggle"><span></span> <kbd>空格</kbd></button>
+            <button id="back">退 3 秒 <kbd>←</kbd></button>
+        </div>
+        <p role="alert" id="warning" hidden>无法播放，请确认 clips 文件夹与本页面保存在同一目录，并使用支持 WAV 的浏览器。</p>
+    </section>
+    <section>
+        <h2>哪一段衔接更自然，情绪更连贯？</h2>
+        <small id="hint" aria-live="polite"></small>
+        <div id="votes" role="group" aria-label="听感偏好">
+            <button data-choice="a">更喜欢 A <kbd>1</kbd></button>
+            <button data-choice="tie">平局 <kbd>2</kbd></button>
+            <button data-choice="b">更喜欢 B <kbd>3</kbd></button>
+        </div>
+        <details>
+            <summary>标记听到的问题或写下感受（可选）</summary>
+            <fieldset id="tags-a"><legend>片段 A</legend></fieldset>
+            <fieldset id="tags-b"><legend>片段 B</legend></fieldset>
+            <textarea id="note" rows="2" aria-label="听感备注" placeholder="可以记录片段、时间点和听感"></textarea>
+        </details>
+        <div class="row nav">
+            <button id="prev">上一组</button>
+            <small id="save"></small>
+            <button id="next"></button>
+        </div>
+    </section>
+</main>
+<footer>A / B 切换播放　·　← / → 快退或快进 3 秒　·　1 / 2 / 3 投票　·　Enter 下一组</footer>
+<script>
+    "use strict";
+    const session = __SESSION_JSON__;
+    const trials = session.trials;
+    const sides = ["a", "b"];
+    const $ = id => document.getElementById(id);
+    const votes = Array.from($("votes").children);
+    const key = "blind-listen:" + session.id;
+    const tags = {
+        rhythm_unstable: "节拍不稳", energy_dip_or_bump: "音量起伏", low_band_crowded: "低频拥挤",
+        vocal_clash: "人声冲突", abrupt_cut: "切入突兀", emotional_break: "情绪断裂", harsh_effect: "效果刺耳"
+    };
+
+    function restore() {
+        try {
+            const saved = JSON.parse(localStorage.getItem(key));
+            if (saved?.length === trials.length && trials.every((t, i) => saved[i].id === t.id)) return saved;
+        } catch { /* Some browsers disallow local storage for file URLs. */ }
+        return trials.map(({id}) => ({id, choice: null, defects: {a: [], b: []}, note: "", heard: {}}));
+    }
+
+    const answers = restore();
+    const firstOpen = () => answers.findIndex(answer => !answer.choice);
+    let index, current, deck;
+
+    function persist() {
+        try {
+            localStorage.setItem(key, JSON.stringify(answers));
+            $("save").textContent = "进度已保存在本机";
+        } catch {
+            $("save").textContent = "此浏览器无法保存进度，请勿刷新";
+        }
+    }
+
+    function download() {
+        const data = {
+            session: session.id,
+            answers: answers.map(({id, choice, defects, note}) => ({id, choice, defects, note}))
+        };
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: "application/json"}));
+        link.download = "blind-" + session.id + ".json";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        $("save").textContent = "请保留下载的 JSON 答卷";
+    }
+
+    function refresh() {
+        const {choice, heard} = answers[index];
+        const ready = heard.a && heard.b;
+        const count = answers.filter(answer => answer.choice).length;
+        const done = count === trials.length;
+        $("progress").textContent = "已完成 " + count + " / " + trials.length;
+        $("position").textContent = "第 " + (index + 1) + " 组";
+        Array.from($("steps").children).forEach((step, i) => {
+            step.classList.toggle("done", !!answers[i].choice);
+            step.setAttribute("aria-current", i === index);
+        });
+        const playing = !deck[current].paused;
+        for (const side of sides) {
+            const active = current === side && playing;
+            $(side).setAttribute("aria-pressed", active);
+            $(side).querySelector("span").textContent = active ? "播放中" : heard[side] ? "已听过" : "试听";
+        }
+        $("toggle").querySelector("span").textContent = playing ? "暂停" : "播放 " + current.toUpperCase();
+        $("hint").textContent = ready ? "按整体听感选择。难分高下时选平局。" : "分别试听 A 和 B 后即可选择。";
+        for (const vote of votes) {
+            vote.disabled = !ready;
+            vote.setAttribute("aria-pressed", choice === vote.dataset.choice);
+        }
+        $("prev").disabled = index === 0;
+        $("next").disabled = !choice;
+        $("next").classList.toggle("complete", done);
+        $("next").textContent = done ? "下载答卷 JSON" : index + 1 < trials.length ? "下一组 →" : "继续未答组";
+    }
+
+    function clock(seconds) {
+        return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
+    }
+
+    function timeline() {
+        const player = deck[current];
+        $("elapsed").textContent = clock(player.currentTime);
+        $("duration").textContent = player.duration ? clock(player.duration) : "–:––";
+        $("seek").disabled = !player.duration;
+        $("seek").max = player.duration || 1;
+        $("seek").value = player.currentTime;
+    }
+
+    // Native audio works directly under file:// without a server or cross-origin fetch.
+    function start(side, restart = false) {
+        const from = deck[current];
+        const to = deck[side];
+        const position = restart || from.ended ? 0 : from.currentTime;
+        if (from !== to) from.pause();
+        current = side;
+        if (from !== to || restart || from.ended) to.currentTime = position;
+        $("warning").hidden = true;
+        to.play().catch(error => {
+            if (to === deck[current] && error.name !== "AbortError") $("warning").hidden = false;
+        });
+        timeline();
+        refresh();
+    }
+
+    function seek(time) {
+        const player = deck[current];
+        if (player.duration) player.currentTime = Math.max(0, Math.min(time, player.duration));
+        timeline();
+    }
+
+    function openTrial(i) {
+        if (deck) {
+            for (const player of Object.values(deck)) {
+                player.pause();
+                player.removeAttribute("src");
+                player.load();
+            }
+        }
+        index = i;
+        current = "a";
+        deck = {};
+        $("warning").hidden = true;
+        const answer = answers[i];
+        for (const side of sides) {
+            const player = deck[side] = new Audio(trials[i][side]);
+            player.ontimeupdate = player.onloadedmetadata = () => {
+                if (player === deck[current]) timeline();
+            };
+            player.onplaying = () => {
+                if (player !== deck[current] || player.paused) return;
+                answer.heard[side] = true;
+                persist();
+                refresh();
+            };
+            player.onpause = player.onended = () => {
+                if (player === deck[current]) refresh();
+            };
+            for (const checkbox of $("tags-" + side).querySelectorAll("input")) {
+                checkbox.checked = answer.defects[side].includes(checkbox.value);
+            }
+        }
+        $("note").value = answer.note;
+        timeline();
+        refresh();
+        persist();
+    }
+
+    trials.forEach((trial, i) => {
+        const step = document.createElement("button");
+        step.title = "第 " + (i + 1) + " 组";
+        step.setAttribute("aria-label", step.title);
+        step.onclick = () => openTrial(i);
+        $("steps").append(step);
+    });
+    for (const side of sides) {
+        $(side).onclick = () => start(side);
+        const panel = $("tags-" + side);
+        for (const [tag, name] of Object.entries(tags)) {
+            const label = document.createElement("label");
+            const input = document.createElement("input");
+            input.type = "checkbox";
+            input.value = tag;
+            label.append(input, name);
+            panel.append(label);
+        }
+        panel.onchange = () => {
+            answers[index].defects[side] = Array.from(panel.querySelectorAll(":checked"), box => box.value);
+            persist();
+        };
+    }
+    $("note").oninput = () => {
+        answers[index].note = $("note").value;
+        persist();
+    };
+    for (const vote of votes) {
+        vote.onclick = () => {
+            answers[index].choice = vote.dataset.choice;
+            persist();
+            refresh();
+        };
+    }
+    $("toggle").onclick = () => deck[current].paused ? start(current) : deck[current].pause();
+    $("seek").oninput = () => seek(Number($("seek").value));
+    $("back").onclick = () => seek(deck[current].currentTime - 3);
+    $("replay").onclick = () => start(current, true);
+    $("prev").onclick = () => openTrial(index - 1);
+    $("next").onclick = () => {
+        if (firstOpen() < 0) download();
+        else openTrial(index + 1 < trials.length ? index + 1 : firstOpen());
+    };
+    document.addEventListener("keydown", event => {
+        if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey ||
+            event.target.matches("textarea")) return;
+        const name = event.key.toLowerCase();
+        if ((name === " " || name === "enter") && event.target.matches("input[type=checkbox], summary")) return;
+        if (sides.includes(name)) start(name);
+        else if (name === " ") $("toggle").click();
+        else if (name === "r") $("replay").click();
+        else if (name === "arrowleft") $("back").click();
+        else if (name === "arrowright") seek(deck[current].currentTime + 3);
+        else if (["1", "2", "3"].includes(name)) votes[Number(name) - 1].click();
+        else if (name === "enter" && firstOpen() >= 0) $("next").click();
+        else return;
+        event.preventDefault();
+    });
+    openTrial(Math.max(0, firstOpen()));
+</script>
+</html>

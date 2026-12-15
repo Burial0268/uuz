@@ -10,13 +10,12 @@ Strictly obeys docs/EVALUATION_PROTOCOL.md Firewall & Anti-Overfitting Principle
 
 Subcommands:
   1. audit-clips         Waveform-only blinded stereo panning (3-band P_l/P_m/P_h),
-                         M/S width continuity, dynamic crest preservation, and IEC 1672
+                         M/S width continuity, dynamic crest preservation, and IEC 61672-1
                          A-weighted M/S spectral excess step (inspired by sony/fxnorm-automix).
                          Works on ANY simple_comparison.json + ml_blind_clips/.
   2. audit-vocals        Zero-shot MUSDB18-HQ audit of frozen 0 MB `uuz analyze-track`
                          (foreground.vocalLikelihood, leadSalience, legacy vocalActivity)
-                         against ground-truth `vocals.wav` stems at 0.25 s and 2.0 s bar scales.
-                         Directly comparable to AutoMix v2.0's 0.642 mid-band AUC reference.
+                         against ground-truth `vocals.wav` stems at 0.25 s and 2.0 s scales.
   3. audit-stems         Offline post-hoc MUSDB18-HQ ground-truth simultaneous `vocals.wav`
                          and sub-220 Hz `bass.wav` overlap audit on rendered transitions.
   4. build-musdb-manifest Builds an artist-disjoint, holdout-only `mixture.wav` manifest
@@ -334,7 +333,7 @@ def eval_clip_stereo_dynamics(
     ctx_w_p95 = float(np.percentile(ctx_wd, 95))
     excess_ms_width_jump = max(0.0, seam_w_jump - ctx_w_p95)
 
-    # 3) IEC 1672 A-weighted Sum/Diff (Mid/Side) spectral excess step (dB, length-invariant)
+    # 3) IEC 61672-1 A-weighted Sum/Diff (Mid/Side) spectral excess step (dB, length-invariant)
     aw_pow = a_weighting_gain(freqs) ** 2
     aud_mask = (freqs >= 30.0) & (freqs <= min(16000.0, 0.48 * sr))
     aw_sub = aw_pow[aud_mask]
@@ -777,11 +776,6 @@ def cmd_audit_vocals(args: argparse.Namespace) -> None:
                         "valid_tracks": len(t_list),
                     }
                 )
-    print(
-        "\nReference baseline (AutoMix v2.0 / Metrolist+, 88 tracks, mid-band energy): "
-        "bar-scale pooled ROC-AUC = 0.642"
-    )
-
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(
@@ -790,7 +784,6 @@ def cmd_audit_vocals(args: argparse.Namespace) -> None:
                     "musdb_root": str(args.musdb_root),
                     "split": args.split,
                     "num_tracks": len(tracks),
-                    "reference_midband_auc": 0.642,
                     "summary": summary_rows,
                     "per_track": track_records,
                 },
