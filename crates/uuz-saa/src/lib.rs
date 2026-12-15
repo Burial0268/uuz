@@ -83,7 +83,9 @@ pub struct TempoCandidate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Phrase {
+    /// Absolute song time of the first beat in this phrase.
     pub start: f32,
+    /// Absolute song time of the last beat in this phrase.
     pub end: f32,
     pub index: u32,
 }
@@ -296,9 +298,7 @@ pub fn analyze_mono_samples(
         &sections::SectionHints {
             duration,
             content_end,
-            tempo: bpm
-                .as_ref()
-                .and_then(|b| sections::confident_tempo(b.bpm, b.confidence)),
+            tempo: bpm.as_ref().and_then(sections::confident_structure_tempo),
             vocal_activity: vocal_activity.as_ref(),
         },
     );
@@ -365,45 +365,9 @@ pub(crate) fn complete_analysis(mut result: TrackAnalysis) -> TrackAnalysis {
         duration,
         ..
     } = &result;
-    let phrases = bpm.as_ref().and_then(|b| {
-        if b.confidence < 0.3 || b.beat_grid.len() < 32 {
-            return None;
-        }
-        let beats_per_phrase = 16usize;
-        let phrases: Vec<Phrase> = b
-            .beat_grid
-            .chunks(beats_per_phrase)
-            .enumerate()
-            .filter(|(_, chunk)| chunk.len() >= beats_per_phrase)
-            .map(|(i, chunk)| Phrase {
-                start: chunk[0],
-                end: chunk[beats_per_phrase - 1],
-                index: i as u32,
-            })
-            .collect();
-        if phrases.len() < 2 {
-            return None;
-        }
-        let intro_end = intro
-            .as_ref()
-            .map(|i| i.energy_build_duration)
-            .unwrap_or(0.0);
-        let mix_in_phrase = phrases
-            .iter()
-            .find(|p| p.start >= intro_end)
-            .cloned()
-            .unwrap_or_else(|| phrases[0].clone());
-        let mix_out_phrase = if phrases.len() >= 4 {
-            Some(phrases[phrases.len() - 4].clone())
-        } else {
-            Some(phrases[phrases.len() - 2].clone())
-        };
-        Some(PhraseAnalysis {
-            phrases,
-            mix_out_phrase,
-            mix_in_phrase: Some(mix_in_phrase),
-        })
-    });
+    let phrases = bpm
+        .as_ref()
+        .and_then(|b| phrase_analysis(b, intro.as_ref()));
     // Mix candidates keep the old grid so that AutoMix without emotional
     // transitions plans exactly as it did before sections were detected.
     let legacy_sections = analyze_legacy_grid_sections(
@@ -426,4 +390,149 @@ pub(crate) fn complete_analysis(mut result: TrackAnalysis) -> TrackAnalysis {
     result.phrases = phrases;
     result.mix_candidates = mix_candidates;
     result
+}
+
+fn phrase_analysis(bpm: &BPMResult, intro: Option<&IntroAnalysis>) -> Option<PhraseAnalysis> {
+    let head_phrases = confident_bar_phrases(bpm.head.as_ref());
+    let tail_phrases = confident_bar_phrases(bpm.tail.as_ref());
+    if head_phrases.is_empty() && tail_phrases.len() < 2 {
+        return None;
+    }
+
+    let intro_end = intro
+        .map(|value| value.energy_build_duration)
+        .unwrap_or(0.0);
+    let mix_in_start = head_phrases
+        .iter()
+        .find(|phrase| phrase.start >= intro_end)
+        .or_else(|| head_phrases.first())
+        .map(|phrase| phrase.start);
+    let mix_out_start = if tail_phrases.len() >= 4 {
+        tail_phrases
+            .get(tail_phrases.len() - 4)
+            .map(|phrase| phrase.start)
+    } else if tail_phrases.len() >= 2 {
+        tail_phrases
+            .get(tail_phrases.len() - 2)
+            .map(|phrase| phrase.start)
+    } else {
+        None
+    };
+
+    let mut phrases = head_phrases;
+    phrases.extend(tail_phrases);
+    phrases.sort_by(|left, right| left.start.total_cmp(&right.start));
+    phrases.dedup_by(|left, right| (left.start - right.start).abs() < 0.25);
+    for (index, phrase) in phrases.iter_mut().enumerate() {
+        phrase.index = index as u32;
+    }
+    let phrase_at = |start: Option<f32>| {
+        start.and_then(|start| {
+            phrases
+                .iter()
+                .find(|phrase| (phrase.start - start).abs() < 0.25)
+                .cloned()
+        })
+    };
+    let mix_out_phrase = phrase_at(mix_out_start);
+    let mix_in_phrase = phrase_at(mix_in_start);
+
+    Some(PhraseAnalysis {
+        phrases,
+        mix_out_phrase,
+        mix_in_phrase,
+    })
+}
+
+fn confident_bar_phrases(region: Option<&BeatRegion>) -> Vec<Phrase> {
+    let Some(region) = region.filter(|region| {
+        region.confidence >= 0.5
+            && region.meter_confidence >= 0.35
+            && region.period.is_finite()
+            && region.period > 0.0
+    }) else {
+        return Vec::new();
+    };
+    let Some(downbeat_index) = region.downbeat.map(usize::from) else {
+        return Vec::new();
+    };
+    const BEATS_PER_PHRASE: usize = 16;
+    if downbeat_index >= region.beats.len() {
+        return Vec::new();
+    }
+
+    (downbeat_index..region.beats.len())
+        .step_by(BEATS_PER_PHRASE)
+        .filter_map(|start| {
+            let end = start.checked_add(BEATS_PER_PHRASE - 1)?;
+            (end < region.beats.len()).then(|| Phrase {
+                start: region.beats[start],
+                end: region.beats[end],
+                index: 0,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod phrase_tests {
+    use super::*;
+
+    fn beat_region(start: f32, count: usize, downbeat: Option<u8>) -> BeatRegion {
+        let period = 0.5;
+        BeatRegion {
+            beats: (0..count)
+                .map(|index| start + index as f32 * period)
+                .collect(),
+            phase: start,
+            period,
+            stability: 0.95,
+            coverage: count as f32 * period,
+            confidence: 0.9,
+            meter_confidence: if downbeat.is_some() { 0.8 } else { 0.0 },
+            downbeat,
+        }
+    }
+
+    #[test]
+    fn phrases_use_absolute_measured_beats_and_bar_phase() {
+        let bpm = BPMResult {
+            bpm: 120.0,
+            confidence: 0.9,
+            beat_grid: (0..64).map(|index| index as f32 * 0.5).collect(),
+            analysis_offset: 90.0,
+            tempo_candidates: Vec::new(),
+            head: Some(beat_region(0.2, 80, Some(2))),
+            tail: Some(beat_region(150.1, 96, Some(1))),
+        };
+        let intro = IntroAnalysis {
+            quiet_intro_duration: 8.0,
+            energy_build_duration: 8.0,
+            intro_energy_ratio: 0.5,
+            multiband_energy: None,
+        };
+
+        let analysis = phrase_analysis(&bpm, Some(&intro)).expect("measured bar phrases");
+        assert!((analysis.mix_in_phrase.as_ref().unwrap().start - 9.2).abs() < 1e-3);
+        assert!((analysis.mix_out_phrase.as_ref().unwrap().start - 158.6).abs() < 1e-3);
+        assert_eq!(analysis.mix_in_phrase.as_ref().unwrap().index, 1);
+        assert_eq!(analysis.mix_out_phrase.as_ref().unwrap().index, 5);
+        assert!(analysis.phrases.iter().all(|phrase| phrase.start >= 0.2));
+        assert!(analysis.phrases.iter().any(|phrase| phrase.start >= 150.0));
+    }
+
+    #[test]
+    fn phrases_are_omitted_when_bar_phase_is_unknown() {
+        let bpm = BPMResult {
+            bpm: 120.0,
+            confidence: 0.9,
+            beat_grid: (0..64).map(|index| index as f32 * 0.5).collect(),
+            analysis_offset: 90.0,
+            tempo_candidates: Vec::new(),
+            head: Some(beat_region(0.0, 40, None)),
+            tail: Some(beat_region(150.0, 40, None)),
+        };
+
+        assert!(phrase_analysis(&bpm, None).is_none());
+    }
 }

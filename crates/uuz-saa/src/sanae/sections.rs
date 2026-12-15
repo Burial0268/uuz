@@ -16,7 +16,8 @@ use super::structure::{section_mix_suitability, section_vocal_risk};
 use crate::satori::bounded_fft::BoundedFft;
 use crate::satori::harmony::{KeyAnalysis, estimate_key_from_chroma};
 use crate::{
-    MAX_SONG_SECTIONS, SectionAnalysis, SongSection, SongSectionKind, VocalActivityAnalysis,
+    BPMResult, BeatRegion, MAX_SONG_SECTIONS, SectionAnalysis, SongSection, SongSectionKind,
+    VocalActivityAnalysis,
 };
 
 /// The FFT size is the power of two nearest this frame length, which keeps
@@ -202,6 +203,43 @@ pub struct SectionHints<'a> {
 /// phase, so tempo only scales the search — it never places a boundary.
 pub fn confident_tempo(bpm: f32, confidence: f32) -> Option<f32> {
     (confidence >= 0.3 && bpm.is_finite() && (60.0..=200.0).contains(&bpm)).then_some(bpm)
+}
+
+/// Prefer a phase-checked local pulse for section scale when head and tail agree.
+/// The central-window estimate can choose a half-time candidate that makes phrase-sized
+/// sections twice as long. If local evidence is incomplete, retain the global fallback.
+pub fn confident_structure_tempo(bpm: &BPMResult) -> Option<f32> {
+    let head = reliable_region_tempo(bpm.head.as_ref());
+    let tail = reliable_region_tempo(bpm.tail.as_ref());
+    if let (Some((head_bpm, head_region)), Some((tail_bpm, tail_region))) = (head, tail) {
+        let relative_difference = (head_bpm - tail_bpm).abs() / head_bpm.max(tail_bpm);
+        let has_bar_phase = [head_region, tail_region]
+            .iter()
+            .any(|region| region.downbeat.is_some() && region.meter_confidence >= 0.35);
+        if relative_difference <= 0.03 && has_bar_phase {
+            return Some((head_bpm + tail_bpm) * 0.5);
+        }
+    } else if let Some((tempo, region)) = head.or(tail)
+        && region.downbeat.is_some()
+        && region.meter_confidence >= 0.55
+    {
+        return Some(tempo);
+    }
+
+    confident_tempo(bpm.bpm, bpm.confidence)
+}
+
+fn reliable_region_tempo(region: Option<&BeatRegion>) -> Option<(f32, &BeatRegion)> {
+    let region = region?;
+    if region.confidence < 0.7
+        || region.stability < 0.7
+        || !region.period.is_finite()
+        || region.period <= 0.0
+    {
+        return None;
+    }
+    let tempo = 60.0 / region.period;
+    (tempo.is_finite() && (60.0..=200.0).contains(&tempo)).then_some((tempo, region))
 }
 
 pub(crate) fn analyze_song_sections_and_key(
@@ -896,6 +934,51 @@ mod tests {
     use std::f32::consts::TAU;
 
     const RATE: u32 = 11_025;
+
+    fn beat_region(bpm: f32, downbeat: Option<u8>) -> BeatRegion {
+        let period = 60.0 / bpm;
+        BeatRegion {
+            beats: (0..64).map(|index| index as f32 * period).collect(),
+            phase: 0.0,
+            period,
+            stability: 0.9,
+            coverage: 64.0 * period,
+            confidence: 0.9,
+            meter_confidence: if downbeat.is_some() { 0.8 } else { 0.0 },
+            downbeat,
+        }
+    }
+
+    #[test]
+    fn local_head_and_tail_grids_resolve_a_confident_half_time_estimate() {
+        let bpm = BPMResult {
+            bpm: 60.1,
+            confidence: 0.74,
+            beat_grid: Vec::new(),
+            analysis_offset: 70.0,
+            tempo_candidates: Vec::new(),
+            head: Some(beat_region(120.0, Some(0))),
+            tail: Some(beat_region(120.2, None)),
+        };
+
+        let tempo = confident_structure_tempo(&bpm).expect("local tempo");
+        assert!((tempo - 120.1).abs() < 0.2);
+    }
+
+    #[test]
+    fn conflicting_local_grids_fall_back_to_the_global_tempo() {
+        let bpm = BPMResult {
+            bpm: 100.0,
+            confidence: 0.8,
+            beat_grid: Vec::new(),
+            analysis_offset: 70.0,
+            tempo_candidates: Vec::new(),
+            head: Some(beat_region(120.0, Some(0))),
+            tail: Some(beat_region(110.0, Some(0))),
+        };
+
+        assert_eq!(confident_structure_tempo(&bpm), Some(100.0));
+    }
 
     struct Part {
         seconds: f32,

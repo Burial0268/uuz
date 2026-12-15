@@ -4,7 +4,7 @@ use super::analysis::{self, bpm_from_window, finish_energy, volume_from_totals};
 use super::vocal;
 use crate::sakuya::beats;
 use crate::sanae::sections::{
-    SectionHints, StructureFeatureExtractor, confident_tempo, segment_song,
+    SectionHints, StructureFeatureExtractor, confident_structure_tempo, segment_song,
 };
 use crate::sanae::structure;
 use crate::{
@@ -107,9 +107,7 @@ pub fn analyze_pcm<P: MonoPcm>(
             &SectionHints {
                 duration,
                 content_end,
-                tempo: bpm
-                    .as_ref()
-                    .and_then(|bpm| confident_tempo(bpm.bpm, bpm.confidence)),
+                tempo: bpm.as_ref().and_then(confident_structure_tempo),
                 vocal_activity: vocal_activity.as_ref(),
             },
         )
