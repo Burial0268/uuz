@@ -2,20 +2,25 @@
 """
 UUZ §2.5 Offline Non-Neural Knowledge Distillation (NKD) Trainer.
 
-Strictly obeys artist-disjoint firewall:
-  - Trains ONLY on rows where `split == "tuning"` (zero holdout leakage!).
-  - Evaluates Teacher-Student rank agreement (Spearman rho) and per-pair Top-K recall
-    on the completely unseen `split == "holdout"` pairs.
-  - Compares three 0-neural-weight Student families (pure NumPy, zero ML framework):
-      1. Ridge Linear Regressor (standardized 20-D features)
+Prepare artist-disjoint splits in the source manifest before dumping teacher rows.
+Supply --manifest to keep pairs with shared artists together in validation folds.
+  - Trains only on `split == "tuning"` and checks for overlapping pair IDs.
+  - Optionally reports Teacher-Student rank agreement and per-pair Top-K regret
+    for `split == "holdout"` pairs after fitting the final student.
+  - Compares 0-neural-weight Student families (pure NumPy, zero ML framework):
+      1. Ridge linear regressor (20 features for v6, 24 for v7)
       2. Shallow Depth-3 Gradient Boosted Regression Trees (16 trees, pure arithmetic)
-      3. Hybrid Ridge + Depth-3 GBDT Student (selected on tuning leave-one-pair-out CV)
-  - Exports the winning pure-arithmetic Student (~4 KB JSON) for Rust runtime inference.
+      3. Hybrid Ridge + Depth-3 GBDT Student (selected on grouped tuning CV)
+      4. Ridge for rendered v6 score plus exact source costs (v7 only)
+  - Reports an optional tuning-only ablation on the same folds and rendered target.
+  - Exports the selected pure-arithmetic Student as JSON for Rust runtime inference.
 """
 
 import argparse
+import hashlib
 import json
 import math
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
@@ -44,6 +49,22 @@ FEATURE_NAMES = [
     "virtual_energy_dip",
     "pair_score_total",
 ]
+V6 = "uuz_v6_full"
+V7 = "uuz_v7_continuity"
+SCHEMAS = {
+    V6: FEATURE_NAMES,
+    V7: FEATURE_NAMES + ["intro_loss", "outro_loss", "phrase_cut", "energy_discontinuity"],
+}
+PAIR_SCORE_INDEX = FEATURE_NAMES.index("pair_score_total")
+# Frozen with continuity_objective in src/alice/fitness.rs. Only safe rows enter fitting.
+V7_BASE_WEIGHTS = np.array([0.60, 0.12, 0.10, 0.10, 0.08], dtype=np.float64)
+
+
+def average_ranks(values: np.ndarray) -> np.ndarray:
+    """Assign tied values the midpoint of their occupied ranks."""
+    _, inverse, counts = np.unique(values, return_inverse=True, return_counts=True)
+    ranks = np.cumsum(counts) - (counts - 1) / 2
+    return ranks[inverse]
 
 
 def spearman(xs, ys) -> float:
@@ -51,8 +72,8 @@ def spearman(xs, ys) -> float:
     ys = np.asarray(ys, dtype=np.float64)
     if len(xs) < 2:
         return 0.0
-    rx = np.argsort(np.argsort(xs)).astype(np.float64)
-    ry = np.argsort(np.argsort(ys)).astype(np.float64)
+    rx = average_ranks(xs)
+    ry = average_ranks(ys)
     rx -= rx.mean()
     ry -= ry.mean()
     denom = math.sqrt(float(np.sum(rx * rx) * np.sum(ry * ry)))
@@ -192,78 +213,288 @@ def eval_per_pair_metrics(rows: list, preds: np.ndarray, y: np.ndarray):
     by_pair = defaultdict(list)
     for i, r in enumerate(rows):
         by_pair[r["pair_id"]].append((float(preds[i]), float(y[i])))
-    rhos = []
-    top4_regrets = []
-    top8_regrets = []
+    per_pair = {}
     for pid, items in sorted(by_pair.items()):
         p_arr = [a for a, _ in items]
         y_arr = [b for _, b in items]
-        rhos.append(spearman(p_arr, y_arr))
         true_best = min(y_arr)
         by_pred = sorted(items, key=lambda t: t[0])
-        top4_best = min(b for _, b in by_pred[:4])
-        top8_best = min(b for _, b in by_pred[:8])
-        top4_regrets.append(top4_best - true_best)
-        top8_regrets.append(top8_best - true_best)
+        per_pair[pid] = {
+            "rows": len(items),
+            "spearman": spearman(p_arr, y_arr),
+            "top4_regret": min(b for _, b in by_pred[:4]) - true_best,
+            "top8_regret": min(b for _, b in by_pred[:8]) - true_best,
+        }
+    top4 = [p["top4_regret"] for p in per_pair.values()]
     return {
         "global_spearman": spearman(preds, y),
-        "mean_pair_spearman": float(np.mean(rhos)) if rhos else 0.0,
+        "mean_pair_spearman": float(np.mean([p["spearman"] for p in per_pair.values()])),
         "rmse": float(np.sqrt(np.mean((preds - y) ** 2))),
-        "mean_top4_regret": float(np.mean(top4_regrets)) if top4_regrets else 0.0,
-        "mean_top8_regret": float(np.mean(top8_regrets)) if top8_regrets else 0.0,
+        "mean_top4_regret": float(np.mean(top4)),
+        "p90_top4_regret": float(np.percentile(top4, 90)),
+        "mean_top8_regret": float(np.mean([p["top8_regret"] for p in per_pair.values()])),
+        "per_pair": per_pair,
     }
 
 
-def main():
+def load_manifest(path: Path):
+    """Read pair credits and check the split before using any rows in a fold."""
+    pairs = {}
+    artist_splits = {}
+    for pair in json.loads(path.read_text(encoding="utf-8"))["pairs"]:
+        pid, split = pair["pair_id"], pair["split"]
+        if not pid or pid in pairs or split not in ("tuning", "holdout"):
+            raise ValueError(f"invalid or duplicate manifest pair {pid!r}")
+        family = unicodedata.normalize("NFKC", pair["artist_family"]).casefold()
+        artists = [name.strip() for name in family.split("__to__")]
+        if len(artists) != 2 or not all(artists):
+            raise ValueError(f"invalid artist_family for {pid!r}")
+        for artist in artists:
+            if artist_splits.setdefault(artist, split) != split:
+                raise ValueError(f"artist {artist!r} occurs in both tuning and holdout")
+        pairs[pid] = split, artists
+    return pairs
+
+
+def validation_groups(rows, manifest):
+    """Keep transitive artist connections together, including A→B, B→C, C→D."""
+    tune_pairs = sorted({r["pair_id"] for r in rows})
+    if manifest is None:
+        return [[pid] for pid in tune_pairs]
+    by_artist = defaultdict(list)
+    for pid in tune_pairs:
+        for artist in manifest[pid][1]:
+            by_artist[artist].append(pid)
+    groups = []
+    seen = set()
+    for pid in tune_pairs:
+        if pid in seen:
+            continue
+        group = []
+        pending = [pid]
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            group.append(current)
+            for artist in manifest[current][1]:
+                pending.extend(by_artist.pop(artist, []))
+        groups.append(sorted(group))
+    if len(groups) < 2:
+        raise ValueError("cross-validation requires at least two independent tuning artist groups")
+    return groups
+
+
+def load_dataset(path: Path, manifest=None):
+    """Hash original tuning JSONL bytes so optional evaluation rows cannot affect the model."""
+    digest = hashlib.sha256()
+    pair_splits = {}
+    versions = set()
+    fitness_version = None
+    objective_weights = None
+    tune_rows, hold_rows = [], []
+    with path.open("rb") as source:
+        for line_no, line in enumerate(source, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            pair_id, split = row["pair_id"], row["split"]
+            if not pair_id or split not in ("tuning", "holdout"):
+                raise ValueError(f"invalid pair ID or split on line {line_no}")
+            if manifest is not None and (pair_id not in manifest or split != manifest[pair_id][0]):
+                raise ValueError(f"pair ID or split disagrees with manifest on line {line_no}")
+            if pair_splits.setdefault(pair_id, split) != split:
+                raise ValueError(f"pair ID {pair_id!r} occurs in both tuning and holdout")
+            versions.add(row.get("analysis_version"))
+            # Versionless datasets predate continuity features and always use v6.
+            fitness = row.get("fitness_version", V6)
+            if fitness not in SCHEMAS:
+                raise ValueError(f"unsupported fitness version on line {line_no}: {fitness!r}")
+            if fitness_version is not None and fitness != fitness_version:
+                raise ValueError(f"mixed fitness versions on line {line_no}")
+            fitness_version = fitness
+            if fitness == V7:
+                row_weights = row.get("objective_weights", V7_BASE_WEIGHTS.tolist())
+                weights = np.asarray(row_weights, dtype=np.float64)
+                if (
+                    weights.shape != (5,)
+                    or not np.isfinite(weights).all()
+                    or np.any(weights < 0)
+                    or abs(float(weights.sum()) - 1.0) > 1e-9
+                ):
+                    raise ValueError(f"invalid v7 objective weights on line {line_no}")
+                if objective_weights is not None and not np.allclose(
+                    objective_weights, weights, rtol=0, atol=1e-12
+                ):
+                    raise ValueError("mixed v7 objective weights in teacher dataset")
+                objective_weights = weights
+            names = SCHEMAS[fitness]
+            if row.get("feature_names", names) != names or len(row["features"]) != len(names):
+                raise ValueError(f"invalid feature schema for {fitness} on line {line_no}")
+            if split == "tuning":
+                digest.update(line)
+            if not row.get("safety_passed", True):
+                continue
+            features = np.asarray(row["features"], dtype=np.float64)
+            if features.shape != (len(names),) or not np.isfinite(features).all():
+                raise ValueError(f"invalid teacher features on line {line_no}")
+            if not math.isfinite(row["teacher_j_uuz"]):
+                raise ValueError(f"invalid teacher score on line {line_no}")
+            (tune_rows if split == "tuning" else hold_rows).append(row)
+
+    pair_count = len({row["pair_id"] for row in tune_rows})
+    if pair_count < 2:
+        raise ValueError("leave-one-pair-out CV requires at least two safe tuning pairs")
+    if len(versions) != 1:
+        raise ValueError("mixed analysis versions in teacher dataset")
+    metadata = {
+        "dataset_sha256": digest.hexdigest(),
+        "train_pairs": pair_count,
+        "train_rows": len(tune_rows),
+    }
+    version = versions.pop()
+    if version is not None:
+        metadata["analysis_version"] = version
+    if fitness_version == V7:
+        metadata.update(
+            fitness_version=V7,
+            feature_names=SCHEMAS[V7],
+            objective_weights=(objective_weights if objective_weights is not None else V7_BASE_WEIGHTS).tolist(),
+        )
+    return tune_rows, hold_rows, metadata
+
+
+def training_target(rows: list, y: np.ndarray):
+    # Fit both pair and global offsets on exactly the rows visible to this fold.
+    return 0.5 * y + 0.5 * within_pair_center(rows, y)
+
+
+def fit_students(X: np.ndarray, target: np.ndarray):
+    ridge = fit_ridge(X, target, alpha=25.0)
+    trees = fit_gbdt(X, target, n_trees=16, lr=0.10, max_depth=3, min_leaf=12)
+    return ridge, trees
+
+
+def fit_additive_ridge(rows, X, rendered, objective_weights):
+    """Fit J6 and preserve source costs exactly under the requested profile."""
+    n = len(FEATURE_NAMES)
+    bias, w, mean, std = fit_ridge(X[:, :n], training_target(rows, rendered), alpha=25.0)
+    alpha, costs = objective_weights[0], objective_weights[1:]
+    return (alpha * bias, np.r_[alpha * w, costs],
+            np.r_[mean, np.zeros_like(costs)], np.r_[std, np.ones_like(costs)])
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", type=Path, required=True, help="Path to nkd_dataset.jsonl")
-    ap.add_argument("--out", type=Path, default=Path("models/uuz_nkd_student.json"))
-    args = ap.parse_args()
-
-    raw_rows = [
-        json.loads(line)
-        for line in args.dataset.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    rows = [r for r in raw_rows if r.get("safety_passed", True)]
-    tune_rows = [r for r in rows if r["split"] == "tuning"]
-    hold_rows = [r for r in rows if r["split"] == "holdout"]
+    ap.add_argument("--manifest", type=Path, help="Group tuning folds by connected artist credits")
+    ap.add_argument("--out", type=Path, help="Defaults to models/uuz_nkd_student[_v7].json by fitness")
+    ap.add_argument("--cv-report", type=Path, help="Write tuning-only per-pair CV diagnostics as JSON")
+    ap.add_argument(
+        "--objective-weights",
+        help="v7 weights [J6,intro,outro,phrase,energy] as comma-separated values",
+    )
+    args = ap.parse_args(argv)
+    manifest = load_manifest(args.manifest) if args.manifest else None
+    tune_rows, hold_rows, metadata = load_dataset(args.dataset, manifest)
+    fitness = metadata.get("fitness_version", V6)
+    names = SCHEMAS[fitness]
+    source_objective_weights = np.asarray(
+        metadata.get("objective_weights", V7_BASE_WEIGHTS), dtype=np.float64
+    )
+    objective_weights = source_objective_weights.copy()
+    if args.objective_weights:
+        try:
+            objective_weights = np.asarray(
+                [float(part.strip()) for part in args.objective_weights.split(",")],
+                dtype=np.float64,
+            )
+        except ValueError as exc:
+            ap.error(f"invalid --objective-weights: {exc}")
+        if (
+            fitness != V7
+            or objective_weights.shape != (5,)
+            or not np.isfinite(objective_weights).all()
+            or np.any(objective_weights < 0)
+            or abs(float(objective_weights.sum()) - 1.0) > 1e-9
+        ):
+            ap.error("v7 objective weights must be five finite nonnegative values summing to one")
+    if args.out is None:
+        args.out = Path("models/uuz_nkd_student_v7.json" if fitness == V7 else "models/uuz_nkd_student.json")
+    paths = [p.resolve() for p in (args.dataset, args.manifest, args.out, args.cv_report) if p is not None]
+    if len(set(paths)) != len(paths):
+        ap.error("dataset, manifest, student and CV report require distinct paths")
 
     print(
-        f"Loaded {len(rows)} safe Teacher rows "
-        f"(tuning={len(tune_rows)} across {len(set(r['pair_id'] for r in tune_rows))} pairs, "
+        f"Loaded {len(tune_rows) + len(hold_rows)} safe Teacher rows "
+        f"(tuning={len(tune_rows)} across {metadata['train_pairs']} pairs, "
         f"holdout={len(hold_rows)} across {len(set(r['pair_id'] for r in hold_rows))} pairs)"
     )
 
     X_tr = np.array([r["features"] for r in tune_rows], dtype=np.float64)
     y_tr = np.array([r["teacher_j_uuz"] for r in tune_rows], dtype=np.float64)
-    # Within-pair centered ranking target (50% absolute + 50% within-pair relative) improves both
-    # per-pair candidate ranking AND absolute calibration across unseen artist families.
-    y_tr_rank = 0.5 * y_tr + 0.5 * within_pair_center(tune_rows, y_tr)
-    X_ho = np.array([r["features"] for r in hold_rows], dtype=np.float64)
-    y_ho = np.array([r["teacher_j_uuz"] for r in hold_rows], dtype=np.float64)
+    rendered_target = None
+    if fitness == V7:
+        # Current safe rows use V7_BASE_WEIGHTS. Recover J6, then compose a
+        # preregistered weight profile without touching audio or holdout data.
+        if source_objective_weights[0] <= 0.0:
+            ap.error("dataset v7 weights must assign positive weight to J6 to recover render labels")
+        rendered_target = (
+            y_tr - X_tr[:, len(FEATURE_NAMES):] @ source_objective_weights[1:]
+        ) / source_objective_weights[0]
+        metadata["source_objective_weights"] = source_objective_weights.tolist()
+        y_tr = (
+            objective_weights[0] * rendered_target
+            + X_tr[:, len(FEATURE_NAMES):] @ objective_weights[1:]
+        )
+        metadata["objective_weights"] = objective_weights.tolist()
 
-    # Leave-one-pair-out CV on TUNING ONLY to pick best blend weight (zero holdout touch!)
-    tune_pairs = sorted(set(r["pair_id"] for r in tune_rows))
+    groups = validation_groups(tune_rows, manifest)
+    validation = "leave_one_artist_group_out" if manifest is not None else "leave_one_pair_out"
     cv_preds_lin = np.zeros(len(tune_rows))
     cv_preds_tree = np.zeros(len(tune_rows))
-    for val_pid in tune_pairs:
-        tr_mask = np.array([r["pair_id"] != val_pid for r in tune_rows])
+    cv_preds_20 = np.zeros(len(tune_rows)) if fitness == V7 else cv_preds_lin
+    cv_additive = np.zeros(len(tune_rows)) if fitness == V7 else None
+    for group in groups:
+        val_pairs = set(group)
+        tr_mask = np.array([r["pair_id"] not in val_pairs for r in tune_rows])
         va_mask = ~tr_mask
-        b_cv, w_cv, m_cv, s_cv = fit_ridge(X_tr[tr_mask], y_tr_rank[tr_mask], alpha=25.0)
-        cv_preds_lin[va_mask] = predict_ridge(X_tr[va_mask], b_cv, w_cv, m_cv, s_cv)
-        tb_cv, tlr_cv, tr_cv = fit_gbdt(
-            X_tr[tr_mask], y_tr_rank[tr_mask], n_trees=16, lr=0.10, max_depth=3, min_leaf=12
-        )
-        cv_preds_tree[va_mask] = predict_gbdt(tb_cv, tlr_cv, tr_cv, X_tr[va_mask])
+        fold_rows = [r for r in tune_rows if r["pair_id"] not in val_pairs]
+        target = training_target(fold_rows, y_tr[tr_mask])
+        ridge, trees = fit_students(X_tr[tr_mask], target)
+        cv_preds_lin[va_mask] = predict_ridge(X_tr[va_mask], *ridge)
+        cv_preds_tree[va_mask] = predict_gbdt(*trees, X_tr[va_mask])
+        if fitness == V7:
+            # Only features change in this ablation. Both regressions imitate J_v7.
+            legacy_X = X_tr[:, :len(FEATURE_NAMES)]
+            ridge_20 = fit_ridge(legacy_X[tr_mask], target, alpha=25.0)
+            cv_preds_20[va_mask] = predict_ridge(legacy_X[va_mask], *ridge_20)
+            additive = fit_additive_ridge(
+                fold_rows, X_tr[tr_mask], rendered_target[tr_mask], objective_weights
+            )
+            cv_additive[va_mask] = predict_ridge(X_tr[va_mask], *additive)
 
     best_blend = 0.0
     best_cv_score = -1e9
-    print("\n=== Tuning-Only Leave-One-Pair-Out CV (Zero Holdout Leakage) ===")
+    print(f"\n=== Tuning CV ({validation}, {len(groups)} folds) ===")
+    baseline = eval_per_pair_metrics(tune_rows, X_tr[:, PAIR_SCORE_INDEX], y_tr)
+    print(
+        f"  static PairScore | pair_rho={baseline['mean_pair_spearman']:+.3f} "
+        f"| top4_reg={baseline['mean_top4_regret']:.4f}"
+    )
+    ridge_20_metrics = eval_per_pair_metrics(tune_rows, cv_preds_20, y_tr)
+    if fitness == V7:
+        print(
+            f"  ridge 20-D       | pair_rho={ridge_20_metrics['mean_pair_spearman']:+.3f} "
+            f"| top4_reg={ridge_20_metrics['mean_top4_regret']:.4f}"
+        )
+    blends = {}
     for blend in [0.0, 0.25, 0.50, 0.75, 1.0]:
         cv_p = blend * cv_preds_tree + (1.0 - blend) * cv_preds_lin
         m = eval_per_pair_metrics(tune_rows, cv_p, y_tr)
         score = m["mean_pair_spearman"] - 2.0 * m["mean_top4_regret"]
+        blends[f"{blend:.2f}"] = dict(m, selection_score=score)
         print(
             f"  blend_tree={blend:.2f} | pair_rho={m['mean_pair_spearman']:+.3f} "
             f"| global_rho={m['global_spearman']:+.3f} | top4_reg={m['mean_top4_regret']:.4f} "
@@ -273,17 +504,95 @@ def main():
             best_cv_score = score
             best_blend = blend
 
-    # Fit final non-neural Student strictly on `tuning` split.
-    bias, w, mean, std = fit_ridge(X_tr, y_tr_rank, alpha=25.0)
-    base, lr, trees = fit_gbdt(X_tr, y_tr_rank, n_trees=16, lr=0.10, max_depth=3, min_leaf=12)
+    strategy = "direct"
+    selected = blends[f"{best_blend:.2f}"]
+    additive_metrics = None
+    if fitness == V7:
+        m = eval_per_pair_metrics(tune_rows, cv_additive, y_tr)
+        score = m["mean_pair_spearman"] - 2.0 * m["mean_top4_regret"]
+        additive_metrics = dict(m, selection_score=score)
+        print(f"  additive ridge   | pair_rho={m['mean_pair_spearman']:+.3f} "
+              f"| top4_reg={m['mean_top4_regret']:.4f}")
+        # Prefer the exact additive form when CV utility ties within numerical noise.
+        if score >= best_cv_score - 1e-12:
+            strategy = "additive_ridge"
+            best_blend = 0.0
+            selected = additive_metrics
+        metadata["training_strategy"] = strategy
 
+    if args.cv_report:
+        report = {
+            **metadata,
+            "fitness_version": fitness,
+            "feature_names": names,
+            "split": "tuning",
+            "validation": validation,
+            "validation_groups": groups,
+            "static_pair_score": baseline,
+            "ridge_20": ridge_20_metrics,
+            "blends": blends,
+            "additive_ridge": additive_metrics,
+            "selected_blend": best_blend,
+            "selected": selected,
+        }
+        args.cv_report.parent.mkdir(parents=True, exist_ok=True)
+        args.cv_report.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+
+    # Fit final non-neural Student strictly on `tuning` split.
+    (bias, w, mean, std), (base, lr, trees) = fit_students(X_tr, training_target(tune_rows, y_tr))
+    if strategy == "additive_ridge":
+        bias, w, mean, std = fit_additive_ridge(
+            tune_rows, X_tr, rendered_target, objective_weights
+        )
+
+    # Print top interpretable linear feature weights
+    print(f"\nTop Ridge Weights ({strategy}, negative = lowers J_uuz / better):")
+    order = np.argsort(np.abs(w))[::-1]
+    for idx in order[:10]:
+        print(f"  {names[idx]:<22}: {w[idx]:+.4f}")
+
+    model = {
+        "version": "uuz_nkd_student_v3_continuity" if fitness == V7 else "uuz_nkd_student_v2_fold_local",
+        "train_split": "tuning",
+        **metadata,
+        "objective_weights": objective_weights.tolist(),
+        "training_strategy": strategy,
+        "base_score": base,
+        "learning_rate": lr,
+        # The Rust predictor takes its linear fast path when the tree weight is zero.
+        "trees": trees if best_blend else [],
+        "linear_bias": bias,
+        "linear_weights": [float(v) for v in w],
+        "feature_mean": [float(v) for v in mean],
+        "feature_std": [float(v) for v in std],
+        "blend_tree_weight": best_blend,
+    }
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(model, indent=2, allow_nan=False)
+    args.out.write_text(text, encoding="utf-8")
+    print(f"\nExported pure-arithmetic NKD Student ({len(text)/1024:.1f} KB, 0 neural weights) to: {args.out}")
+
+    if not hold_rows:
+        print("No safe holdout rows supplied. Skipped holdout evaluation.")
+        return
+
+    X_ho = np.array([r["features"] for r in hold_rows], dtype=np.float64)
+    y_ho = np.array([r["teacher_j_uuz"] for r in hold_rows], dtype=np.float64)
+    if fitness == V7:
+        ho_j6 = (
+            y_ho - X_ho[:, len(FEATURE_NAMES):] @ source_objective_weights[1:]
+        ) / source_objective_weights[0]
+        y_ho = (
+            objective_weights[0] * ho_j6
+            + X_ho[:, len(FEATURE_NAMES):] @ objective_weights[1:]
+        )
     pred_lin_ho = predict_ridge(X_ho, bias, w, mean, std)
     pred_tree_ho = predict_gbdt(base, lr, trees, X_ho)
     pred_hyb_ho = best_blend * pred_tree_ho + (1.0 - best_blend) * pred_lin_ho
 
-    print("\n=== Unseen Holdout Split Teacher-Student Agreement (Artist-Disjoint!) ===")
+    print("\n=== Holdout Split Teacher-Student Agreement ===")
     for name, p in [
-        ("Static PairScore (baseline)", X_ho[:, 19]),
+        ("Static PairScore (baseline)", X_ho[:, PAIR_SCORE_INDEX]),
         ("NKD RidgeLinear Student", pred_lin_ho),
         ("NKD Depth3-GBDT (16 trees)", pred_tree_ho),
         (f"NKD Selected (blend={best_blend:.2f})", pred_hyb_ho),
@@ -295,29 +604,6 @@ def main():
             f"| top4_reg={m['mean_top4_regret']:.4f} | top8_reg={m['mean_top8_regret']:.4f} "
             f"| rmse={m['rmse']:.4f}"
         )
-
-    # Print top interpretable linear feature weights
-    print("\nTop Ridge Standardized Feature Weights (negative = lowers J_uuz / better):")
-    order = np.argsort(np.abs(w))[::-1]
-    for idx in order[:10]:
-        print(f"  {FEATURE_NAMES[idx]:<22}: {w[idx]:+.4f}")
-
-    model = {
-        "version": "uuz_nkd_student_v1_tuning_only",
-        "train_split": "tuning",
-        "base_score": base,
-        "learning_rate": lr,
-        "trees": trees,
-        "linear_bias": bias,
-        "linear_weights": [float(v) for v in w],
-        "feature_mean": [float(v) for v in mean],
-        "feature_std": [float(v) for v in std],
-        "blend_tree_weight": best_blend,
-    }
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(model, indent=2)
-    args.out.write_text(text, encoding="utf-8")
-    print(f"\nExported pure-arithmetic NKD Student ({len(text)/1024:.1f} KB, 0 neural weights) to: {args.out}")
 
 
 if __name__ == "__main__":

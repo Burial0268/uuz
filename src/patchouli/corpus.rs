@@ -23,6 +23,10 @@ pub struct PairManifestEntry {
     pub split: String,
     pub track_a_path: PathBuf,
     pub track_b_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_a_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_b_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +52,20 @@ pub fn load_manifest_pairs(
                     scope.spawn(move || {
                         let a = decode_audio_file(&entry.track_a_path)?;
                         let b = decode_audio_file(&entry.track_b_path)?;
+                        if let Some(expected) = &entry.track_a_sha256 {
+                            anyhow::ensure!(
+                                expected.eq_ignore_ascii_case(&a.sha256_hex),
+                                "track A SHA-256 mismatch for pair {}",
+                                entry.pair_id
+                            );
+                        }
+                        if let Some(expected) = &entry.track_b_sha256 {
+                            anyhow::ensure!(
+                                expected.eq_ignore_ascii_case(&b.sha256_hex),
+                                "track B SHA-256 mismatch for pair {}",
+                                entry.pair_id
+                            );
+                        }
                         PreparedPairSources::from_raw_pcm(
                             &entry.pair_id,
                             &entry.stratum,

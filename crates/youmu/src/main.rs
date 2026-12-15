@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use uuz::alice::{CompactFitnessMode, NkdStudentModel, SimpleMethod};
+use uuz::alice::{CompactFitnessMode, SimpleMethod};
 use uuz::marisa::MarisaFramework;
 use uuz::reimu::mixer::{BassSwap, ECHO_MAX_DELAY, EchoOut, FadeStyle};
 use uuz::reimu::resample::decode_audio_file;
@@ -80,7 +80,8 @@ struct Cli {
     planner: PlannerChoice,
     budget_b: usize,
     seed: u64,
-    nkd_model: PathBuf,
+    nkd_model: Option<PathBuf>,
+    fitness_mode: CompactFitnessMode,
     load_plan: Option<PathBuf>,
     save_plan: Option<PathBuf>,
     // Manual transition overrides (all optional; None keeps base plan value)
@@ -124,7 +125,8 @@ PLANNING & PLAN JSON:
   --planner <NAME>           Base planner: uuz|ga|folia|splayer|melox|time|manual (default: uuz)
   --budget <B>               Search render budget for uuz/ga (default: 8)
   --seed <N>                 Deterministic RNG seed (default: 20261214)
-  --nkd-model <JSON>         Path to NKD student JSON (default: models/uuz_nkd_student.json)
+  --fitness <v6|v7>          Render objective for search (default: v6, v7 protects source content)
+  --nkd-model <JSON>         Override the student for the selected objective
   --plan <JSON>              Load exact CrossfadePlan JSON (skips search; CLI flags still override)
   --save-plan <JSON>         Save finalized CrossfadePlan JSON for reproducible editing/replay
 
@@ -184,7 +186,8 @@ where
     let mut planner_explicit = false;
     let mut budget_b = 8usize;
     let mut seed = 2026_1214u64;
-    let mut nkd_model = PathBuf::from("models/uuz_nkd_student.json");
+    let mut nkd_model = None;
+    let mut fitness_mode = CompactFitnessMode::UuzV6;
     let mut load_plan = None;
     let mut save_plan = None;
     let mut exit_secs = None;
@@ -241,7 +244,14 @@ where
             }
             "--budget" => budget_b = next_val(&mut i, "--budget")?.parse()?,
             "--seed" => seed = next_val(&mut i, "--seed")?.parse()?,
-            "--nkd-model" => nkd_model = PathBuf::from(next_val(&mut i, "--nkd-model")?),
+            "--nkd-model" => nkd_model = Some(PathBuf::from(next_val(&mut i, "--nkd-model")?)),
+            "--fitness" => {
+                fitness_mode = match next_val(&mut i, "--fitness")?.as_str() {
+                    "v6" => CompactFitnessMode::UuzV6,
+                    "v7" => CompactFitnessMode::UuzV7,
+                    other => bail!("unknown --fitness {other}, expected v6 or v7"),
+                };
+            }
             "--plan" => load_plan = Some(PathBuf::from(next_val(&mut i, "--plan")?)),
             "--save-plan" => save_plan = Some(PathBuf::from(next_val(&mut i, "--save-plan")?)),
             "--exit" => exit_secs = Some(next_val(&mut i, "--exit")?.parse()?),
@@ -376,6 +386,7 @@ where
         budget_b: budget_b.max(1),
         seed,
         nkd_model,
+        fitness_mode,
         load_plan,
         save_plan,
         exit_secs,
@@ -934,10 +945,9 @@ fn main() -> Result<()> {
     let mut fw = MarisaFramework {
         config: AutoMixConfig::default(),
         format,
-        fitness_mode: CompactFitnessMode::UuzV6,
-        nkd_student: NkdStudentModel::load_or_default(&cli.nkd_model),
         ..MarisaFramework::default()
-    };
+    }
+    .try_with_fitness(cli.fitness_mode, cli.nkd_model.as_deref())?;
 
     if cli.inspect {
         print_inspect(&cli, &pair, &mut fw);

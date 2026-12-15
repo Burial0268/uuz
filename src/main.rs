@@ -5,22 +5,30 @@
 //! - `analyze-track`    Decode and analyze a single audio track with `uuz-saa`, printing or saving JSON.
 //! - `dump-nkd-dataset` Collect real-render `J_uuz` teacher labels for offline NKD distillation.
 //! - `paper-bench` / `compare-simple` Run same-budget multi-method benchmarks and export blind WAVs.
+//! - `compact-ga-ablation` Compare numeric and typed CompactGA operators on tuning-only data.
 //! - `run-all` / `stage0` / `stage2` Run Stage 0/1 space census, coverage gates, and Stage 2 GA studies.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use sha2::{Digest, Sha256};
 
 use uuz::alice::compact::{CompactFitnessMode, build_compact_space};
-use uuz::alice::fitness::{ProxyWeights, ProxyWeightsV6, evaluate_uuz_fitness_v6};
+use uuz::alice::continuity::continuity_features;
+use uuz::alice::fitness::{
+    FITNESS_V7_VERSION, ProxyWeights, ProxyWeightsV6, continuity_objective, evaluate_uuz_fitness_v6,
+};
 use uuz::alice::nkd::{NkdDatasetRow, NkdStudentModel, extract_virtual_features};
 use uuz::alice::search::{DeterministicRng, GaParams};
 use uuz::patchouli::corpus::{
     CorpusManifest, PairManifestEntry, build_pilot_corpus, load_manifest_pairs,
 };
-use uuz::patchouli::report::{run_simple_comparison, run_stage0_and_stage1, run_stage2_benchmark};
-use uuz::reimu::renderer::{ContextPolicy, OutputFormat, render_candidate};
+use uuz::patchouli::report::{
+    run_compact_ga_ablation, run_simple_comparison, run_stage0_and_stage1, run_stage2_benchmark,
+};
+use uuz::reimu::renderer::{ANALYSIS_VERSION, ContextPolicy, OutputFormat, render_candidate};
 use uuz::reimu::resample::{decode_audio_file, to_mono};
 use uuz::reimu::types::AutoMixConfig;
 use uuz::sakuya::beat_plan::{MIX_STABILITY, PLACE_STABILITY};
@@ -40,7 +48,9 @@ struct CliArgs {
     export_blind: bool,
     ga_pop: usize,
     fitness: Option<String>,
-    nkd_model: PathBuf,
+    nkd_model: Option<PathBuf>,
+    compute_budget_ms: Option<f64>,
+    reference_report: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs> {
@@ -49,9 +59,21 @@ fn parse_args() -> Result<CliArgs> {
         .get(1)
         .cloned()
         .unwrap_or_else(|| "run-all".to_string());
-    let mut budget_b = 64usize;
-    let mut num_seeds = 10usize;
-    let mut out_dir = PathBuf::from("artifacts/pilot_run");
+    let mut budget_b = if command == "compact-ga-ablation" {
+        16usize
+    } else {
+        64usize
+    };
+    let mut num_seeds = if command == "compact-ga-ablation" {
+        11usize
+    } else {
+        10usize
+    };
+    let mut out_dir = PathBuf::from(if command == "compact-ga-ablation" {
+        "artifacts/compact_ga_ablation_v1"
+    } else {
+        "artifacts/pilot_run"
+    });
     let mut manifest = None;
     let mut scan_dir = None;
     let mut audio_file = None;
@@ -59,7 +81,9 @@ fn parse_args() -> Result<CliArgs> {
     let mut export_blind = false;
     let mut ga_pop = 32usize;
     let mut fitness = None;
-    let mut nkd_model = PathBuf::from("models/uuz_nkd_student.json");
+    let mut nkd_model = None;
+    let mut compute_budget_ms = None;
+    let mut reference_report = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -130,10 +154,25 @@ fn parse_args() -> Result<CliArgs> {
             }
             "--nkd-model" => {
                 i += 1;
-                nkd_model = PathBuf::from(
+                nkd_model = Some(PathBuf::from(
                     args.get(i)
                         .ok_or_else(|| anyhow::anyhow!("missing --nkd-model"))?,
+                ));
+            }
+            "--compute-ms" => {
+                i += 1;
+                compute_budget_ms = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("missing --compute-ms"))?
+                        .parse()?,
                 );
+            }
+            "--reference-report" => {
+                i += 1;
+                reference_report =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        anyhow::anyhow!("missing --reference-report")
+                    })?));
             }
             "--export-blind" => {
                 export_blind = true;
@@ -156,7 +195,154 @@ fn parse_args() -> Result<CliArgs> {
         ga_pop,
         fitness,
         nkd_model,
+        compute_budget_ms,
+        reference_report,
     })
+}
+
+fn validate_tuning_manifest(path: &Path) -> Result<(String, BTreeMap<String, String>)> {
+    let bytes = std::fs::read(path)?;
+    let manifest: CorpusManifest = serde_json::from_slice(&bytes)?;
+    ensure!(
+        manifest.pairs.len() == 8,
+        "CompactGA v1 requires exactly eight tuning pairs"
+    );
+    let mut pair_ids = HashSet::new();
+    for pair in &manifest.pairs {
+        ensure!(
+            pair.split == "tuning",
+            "CompactGA ablation accepts tuning-only manifests, found split '{}' for pair {}",
+            pair.split,
+            pair.pair_id
+        );
+        ensure!(
+            pair_ids.insert(pair.pair_id.as_str()),
+            "duplicate pair ID {} in manifest",
+            pair.pair_id
+        );
+    }
+    let artist_group_ids = connected_artist_group_ids(&manifest.pairs)?;
+    Ok((format!("{:x}", Sha256::digest(bytes)), artist_group_ids))
+}
+
+fn connected_artist_group_ids(pairs: &[PairManifestEntry]) -> Result<BTreeMap<String, String>> {
+    let mut adjacency: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut pair_artists: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pair in pairs {
+        let artists: Vec<String> = pair
+            .artist_family
+            .split("__to__")
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        ensure!(
+            artists.len() == 2,
+            "invalid artist_family for pair {}",
+            pair.pair_id
+        );
+        for artist in &artists {
+            adjacency.entry(artist.clone()).or_default();
+        }
+        for window in artists.windows(2) {
+            adjacency
+                .entry(window[0].clone())
+                .or_default()
+                .insert(window[1].clone());
+            adjacency
+                .entry(window[1].clone())
+                .or_default()
+                .insert(window[0].clone());
+        }
+        pair_artists.insert(pair.pair_id.clone(), artists);
+    }
+
+    // Group connected artist families while keeping names out of the report. The
+    // traversal and IDs are stable because the adjacency map is ordered.
+    let mut component_by_artist = BTreeMap::new();
+    let mut group_index = 0usize;
+    for root in adjacency.keys() {
+        if component_by_artist.contains_key(root) {
+            continue;
+        }
+        let mut stack = vec![root.clone()];
+        while let Some(artist) = stack.pop() {
+            if component_by_artist.contains_key(&artist) {
+                continue;
+            }
+            component_by_artist.insert(artist.clone(), group_index);
+            if let Some(neighbors) = adjacency.get(&artist) {
+                stack.extend(
+                    neighbors
+                        .iter()
+                        .filter(|neighbor| !component_by_artist.contains_key(*neighbor))
+                        .cloned(),
+                );
+            }
+        }
+        group_index += 1;
+    }
+    let artist_group_ids = pair_artists
+        .into_iter()
+        .map(|(pair_id, artists)| {
+            let group = component_by_artist[&artists[0]];
+            (pair_id, format!("ag_{group:03}"))
+        })
+        .collect();
+    Ok(artist_group_ids)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn compact_ga_run_metadata(
+    manifest_sha256: &str,
+    nkd_model_path: &Path,
+) -> Result<serde_json::Value> {
+    let cwd = std::env::current_dir()?;
+    let git_head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&cwd)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let git_dirty = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&cwd)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| !output.stdout.is_empty());
+    let source_paths = [
+        "src/alice/compact.rs",
+        "src/alice/search.rs",
+        "src/alice/fitness.rs",
+        "src/alice/continuity.rs",
+        "src/alice/nkd.rs",
+        "src/patchouli/report.rs",
+        "src/main.rs",
+    ];
+    let source_sha256: BTreeMap<String, String> = source_paths
+        .iter()
+        .map(|relative| Ok(((*relative).to_string(), sha256_file(&cwd.join(relative))?)))
+        .collect::<Result<_>>()?;
+    let binary_sha256 = sha256_file(&std::env::current_exe()?)?;
+    let available_parallelism = std::thread::available_parallelism().map(usize::from).ok();
+    Ok(serde_json::json!({
+        "git_head": git_head,
+        "git_worktree_dirty": git_dirty,
+        "manifest_sha256": manifest_sha256,
+        "nkd_model_sha256": sha256_file(nkd_model_path)?,
+        "source_sha256": source_sha256,
+        "binary_sha256": binary_sha256,
+        "os": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+        "available_parallelism": available_parallelism,
+    }))
 }
 
 fn build_stratified_manifest(dir: &PathBuf, target_pairs: usize, out_dir: &PathBuf) -> Result<()> {
@@ -363,6 +549,8 @@ fn build_stratified_manifest(dir: &PathBuf, target_pairs: usize, out_dir: &PathB
                     },
                     track_a_path: metas[i].path.clone(),
                     track_b_path: metas[j].path.clone(),
+                    track_a_sha256: None,
+                    track_b_sha256: None,
                 });
             }
         };
@@ -455,6 +643,28 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    let tuning_manifest_info = if cli.command == "compact-ga-ablation" {
+        ensure!(
+            cli.fitness.as_deref().is_none_or(|fitness| fitness == "v7"),
+            "compact-ga-ablation requires the frozen v7 objective"
+        );
+        ensure!(
+            cli.num_seeds >= 10,
+            "compact-ga-ablation requires at least 10 seeds"
+        );
+        ensure!(
+            cli.compute_budget_ms
+                .is_none_or(|cap| cap.is_finite() && cap > 0.0),
+            "--compute-ms must be finite and positive"
+        );
+        let manifest_path = cli
+            .manifest
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("compact-ga-ablation requires --manifest"))?;
+        Some(validate_tuning_manifest(manifest_path)?)
+    } else {
+        None
+    };
     let format = OutputFormat::default();
     let config = AutoMixConfig::default();
     let weights = ProxyWeights::default();
@@ -489,20 +699,111 @@ fn main() -> Result<()> {
             build_pilot_corpus(format)?
         }
     };
+    let common_pair_preparation_wall_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     println!(
         "Prepared {} pairs (shared analysis + format conversion) in {:.2} s\n",
         pairs.len(),
-        t_load.elapsed().as_secs_f64()
+        common_pair_preparation_wall_ms / 1000.0
     );
 
+    if cli.command == "compact-ga-ablation" {
+        let (manifest_sha256, artist_group_ids) = tuning_manifest_info
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing validated tuning manifest metadata"))?;
+        let nkd_student = NkdStudentModel::for_run(cli.nkd_model.as_deref(), true)?;
+        let nkd_model_path = cli
+            .nkd_model
+            .as_deref()
+            .unwrap_or_else(|| Path::new(uuz::alice::nkd::V7_MODEL_PATH));
+        let seeds: Vec<u64> = (0..cli.num_seeds)
+            .map(|i| 2026_1214_u64 + i as u64 * 7919)
+            .collect();
+        let report = run_compact_ga_ablation(
+            &pairs,
+            &config,
+            cli.budget_b,
+            &seeds,
+            CompactFitnessMode::UuzV7,
+            &nkd_student,
+            manifest_sha256,
+            artist_group_ids,
+            cli.compute_budget_ms,
+            common_pair_preparation_wall_ms,
+            &cli.out_dir,
+            cli.reference_report.as_deref(),
+        )?;
+        let metadata = compact_ga_run_metadata(manifest_sha256, nkd_model_path)?;
+        std::fs::write(
+            cli.out_dir.join("run_metadata.json"),
+            serde_json::to_string_pretty(&metadata)?,
+        )?;
+        println!(
+            "CompactGA tuning ablation complete. Pairs={}, seeds={}, B={}, C={:.3} ms. Full results are in {}/compact_ga_ablation.json",
+            report.tuning_pair_n,
+            report.seeds.len(),
+            report.budget_b,
+            report.compute_cap_ms,
+            cli.out_dir.display()
+        );
+        println!(
+            "Numeric J7={:.4}, structure-aware J7={:.4}, paired delta={:.4}, regret={:.4} vs {:.4}, wins/ties/losses={}/{}/{}",
+            report.summary.mean_numeric_j7,
+            report.summary.mean_structured_j7,
+            report.summary.mean_paired_delta_j7,
+            report.summary.mean_numeric_regret,
+            report.summary.mean_structured_regret,
+            report.summary.structured_wins,
+            report.summary.ties,
+            report.summary.numeric_wins
+        );
+        if report.reference_reused {
+            println!(
+                "Reused the verified finite reference, avoiding {} renderer attempts and {:.1} min. Source report SHA-256={}",
+                report.reference_render_attempts_avoided,
+                report.reference_wall_ms_avoided / 60_000.0,
+                report
+                    .reference_source_report_sha256
+                    .as_deref()
+                    .unwrap_or("missing")
+            );
+        } else {
+            println!(
+                "Full-reference renders={}, cache hits={}, reference wall={:.1} min",
+                report.reference_total_render_attempts,
+                report.reference_total_cache_hits,
+                report.reference_total_wall_ms / 60_000.0
+            );
+        }
+        println!(
+            "Process peak working set={}",
+            report
+                .process_peak_working_set_bytes
+                .map(|bytes| format!("{:.2} GiB", bytes as f64 / 1024_f64.powi(3)))
+                .unwrap_or_else(|| "unavailable".to_string())
+        );
+        return Ok(());
+    }
+
     if cli.command == "dump-nkd-dataset" {
+        let v7 = match cli.fitness.as_deref() {
+            Some("v7") => true,
+            Some("v6" | "uuz") | None => false,
+            Some(other) => bail!("unknown teacher {other} (expected v6 or v7)"),
+        };
+        let objective_weights = if v7 {
+            NkdStudentModel::for_run(cli.nkd_model.as_deref(), true)?.objective_weights
+        } else {
+            uuz::alice::V7_BASE_WEIGHTS
+        };
         let mut split_by_pair: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(mpath) = &cli.manifest
-            && let Ok(text) = std::fs::read_to_string(mpath)
-            && let Ok(m) = serde_json::from_str::<CorpusManifest>(&text)
-        {
+        if let Some(mpath) = &cli.manifest {
+            let m: CorpusManifest = serde_json::from_str(&std::fs::read_to_string(mpath)?)?;
             for e in m.pairs {
-                split_by_pair.insert(e.pair_id, e.split);
+                if !matches!(e.split.as_str(), "tuning" | "holdout")
+                    || split_by_pair.insert(e.pair_id.clone(), e.split).is_some()
+                {
+                    bail!("unknown split or repeated pair ID {}", e.pair_id);
+                }
             }
         }
         let samples_per_pair = cli.budget_b.max(16);
@@ -537,8 +838,9 @@ fn main() -> Result<()> {
                             &pair.analysis_b,
                         );
                         let (compact, _) = build_compact_space(&ctx);
-                        let mut rng =
-                            DeterministicRng::new(2026_1214 ^ (pidx as u64 * 6364136223846793005));
+                        let mut rng = DeterministicRng::new(
+                            2026_1214 ^ (pidx as u64).wrapping_mul(6364136223846793005),
+                        );
                         // Stratified across recipes so Teacher labels cover BeatMix/Plateau/Blend/Handoff/RingOut.
                         let mut by_recipe: BTreeMap<RecipeKind, Vec<_>> = BTreeMap::new();
                         for c in compact.values() {
@@ -546,7 +848,7 @@ fn main() -> Result<()> {
                         }
                         let mut picked = Vec::with_capacity(samples_per_pair);
                         let mut seen = HashSet::new();
-                        let per_recipe = (samples_per_pair / by_recipe.len().max(1)).max(4);
+                        let per_recipe = samples_per_pair / by_recipe.len().max(1);
                         for group in by_recipe.values_mut() {
                             rng.shuffle(group);
                             for c in group.iter().take(per_recipe) {
@@ -567,13 +869,14 @@ fn main() -> Result<()> {
                         }
                         let mut rows = Vec::with_capacity(picked.len());
                         for c in picked {
-                            let feats = extract_virtual_features(
+                            let mut feats = extract_virtual_features(
                                 &c.plan,
                                 &c.pair_score,
                                 &pair.analysis_a,
                                 &pair.analysis_b,
                                 ctx.effective_end,
-                            );
+                            )
+                            .to_vec();
                             let rendered = render_candidate(pair, &c.plan, format, policy);
                             let bd = evaluate_uuz_fitness_v6(
                                 &rendered.plan_snapshot,
@@ -582,13 +885,31 @@ fn main() -> Result<()> {
                                 &rendered.status,
                                 &w6,
                             );
+                            let teacher_j_uuz = if v7 {
+                                let costs = continuity_features(
+                                    &rendered.plan_snapshot,
+                                    &pair.analysis_a,
+                                    &pair.analysis_b,
+                                );
+                                feats.extend_from_slice(&costs);
+                                continuity_objective(&bd, costs, objective_weights)
+                            } else {
+                                bd.j_proxy
+                            };
                             rows.push(NkdDatasetRow {
+                                analysis_version: ANALYSIS_VERSION.to_owned(),
+                                fitness_version: if v7 {
+                                    FITNESS_V7_VERSION.to_owned()
+                                } else {
+                                    bd.version
+                                },
+                                objective_weights: v7.then_some(objective_weights),
                                 pair_id: pair.pair_id.clone(),
                                 stratum: pair.stratum.clone(),
                                 split: split.clone(),
                                 canonical_key: c.canonical_key.0.clone(),
                                 features: feats,
-                                teacher_j_uuz: bd.j_proxy,
+                                teacher_j_uuz,
                                 safety_passed: bd.safety_passed,
                             });
                         }
@@ -625,7 +946,8 @@ fn main() -> Result<()> {
             Some("v4") => CompactFitnessMode::DspV4,
             Some("v5") => CompactFitnessMode::DspV5,
             Some("v6") | Some("uuz") => CompactFitnessMode::UuzV6,
-            Some(other) => bail!("unknown --fitness mode: {other} (expected v2|v3|v4|v5|v6)"),
+            Some("v7") => CompactFitnessMode::UuzV7,
+            Some(other) => bail!("unknown --fitness mode: {other} (expected v2|v3|v4|v5|v6|v7)"),
             None => {
                 if cli.command == "paper-bench" {
                     CompactFitnessMode::UuzV6
@@ -634,7 +956,8 @@ fn main() -> Result<()> {
                 }
             }
         };
-        let nkd_student = NkdStudentModel::load_or_default(&cli.nkd_model);
+        let nkd_student =
+            NkdStudentModel::for_run(cli.nkd_model.as_deref(), mode == CompactFitnessMode::UuzV7)?;
         println!(
             "NKD Student Runtime: {} (trees={}, train_split={}, blend_tree={:.2})",
             nkd_student.version,
@@ -834,4 +1157,43 @@ fn main() -> Result<()> {
         }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::connected_artist_group_ids;
+    use uuz::patchouli::corpus::PairManifestEntry;
+
+    fn pair(pair_id: &str, artist_family: &str) -> PairManifestEntry {
+        PairManifestEntry {
+            pair_id: pair_id.to_string(),
+            stratum: "test".to_string(),
+            artist_family: artist_family.to_string(),
+            split: "tuning".to_string(),
+            track_a_path: PathBuf::new(),
+            track_b_path: PathBuf::new(),
+            track_a_sha256: None,
+            track_b_sha256: None,
+        }
+    }
+
+    #[test]
+    fn artist_groups_are_transitive_stable_and_case_insensitive() {
+        let pairs = vec![
+            pair("ab", "Alice__to__Bob"),
+            pair("bc", "bob__to__Carol"),
+            pair("xy", "Xavier__to__Yuki"),
+        ];
+        let groups = connected_artist_group_ids(&pairs).unwrap();
+        assert_eq!(groups["ab"], groups["bc"]);
+        assert_ne!(groups["ab"], groups["xy"]);
+        assert_eq!(groups, connected_artist_group_ids(&pairs).unwrap());
+    }
+
+    #[test]
+    fn artist_group_rejects_malformed_families() {
+        assert!(connected_artist_group_ids(&[pair("bad", "artist-without-delimiter")]).is_err());
+    }
 }

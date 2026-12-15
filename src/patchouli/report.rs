@@ -1,22 +1,26 @@
 //! Stage 0 / Stage 1 / Stage 2 experiment runner, JSONL reproducibility logs,
 //! latency profiler, and blinded pairwise listening package generator.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::cache::RenderCache;
 use crate::alice::compact::{
     CompactFitnessMode, CompactRunResult, SimpleMethod, build_compact_space, run_simple_method,
+    run_simple_method_with_compute_cap, run_simple_method_with_progress,
 };
 use crate::alice::fitness::{
-    FITNESS_VERSION, ProxyWeights, ProxyWeightsV2, ProxyWeightsV3, ProxyWeightsV4, ProxyWeightsV5,
-    ProxyWeightsV6, evaluate_proxy_fitness,
+    FITNESS_V2_VERSION, FITNESS_V3_VERSION, FITNESS_V4_VERSION, FITNESS_V5_VERSION,
+    FITNESS_V6_VERSION, FITNESS_V7_VERSION, FITNESS_VERSION, ProxyWeights, ProxyWeightsV2,
+    ProxyWeightsV3, ProxyWeightsV4, ProxyWeightsV5, ProxyWeightsV6, evaluate_proxy_fitness,
 };
 use crate::alice::nkd::NkdStudentModel;
 use crate::alice::search::{
@@ -707,6 +711,8 @@ pub struct SimpleArmClip {
     pub pair_id: String,
     pub stratum: String,
     pub method: SimpleMethod,
+    #[serde(default)]
+    pub seed: u64,
     pub blind_id: String,
     pub wav_path: String,
     pub wav_sha256: String,
@@ -779,6 +785,38 @@ pub struct SimpleComparisonReport {
     pub blind_clips: Vec<SimpleArmClip>,
 }
 
+#[derive(Serialize)]
+struct SimpleRunRecord {
+    budget_b: usize,
+    analysis_version: &'static str,
+    renderer_version: &'static str,
+    fitness_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuity_objective_weights: Option<[f64; 5]>,
+    cache_hit_rate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuity_costs: Option<[f64; 4]>,
+    #[serde(flatten)]
+    run: CompactRunResult,
+}
+
+// Tempo ramps change the rendered lead length. Keep the same number of frames
+// around each actual fade onset, without altering the mix or adding silence.
+fn aligned_clip(
+    pcm: &[f32],
+    channels: usize,
+    actual_lead: usize,
+    common_lead: usize,
+    frames_from_onset: usize,
+) -> Result<&[f32]> {
+    let start = actual_lead
+        .checked_sub(common_lead)
+        .context("insufficient pre-fade audio")?;
+    let end = actual_lead + frames_from_onset;
+    pcm.get(start * channels..end * channels)
+        .context("insufficient post-fade audio")
+}
+
 pub fn run_simple_comparison(
     pairs: &[PreparedPairSources],
     config: &AutoMixConfig,
@@ -788,6 +826,16 @@ pub fn run_simple_comparison(
     nkd_student: &NkdStudentModel,
     out_dir: &Path,
 ) -> Result<SimpleComparisonReport> {
+    ensure!(!seeds.is_empty(), "comparison requires at least one seed");
+    ensure!(budget_b > 0, "comparison requires a positive render budget");
+    let fitness_version = match mode {
+        CompactFitnessMode::ProxyV2 => FITNESS_V2_VERSION,
+        CompactFitnessMode::DspV3 => FITNESS_V3_VERSION,
+        CompactFitnessMode::DspV4 => FITNESS_V4_VERSION,
+        CompactFitnessMode::DspV5 => FITNESS_V5_VERSION,
+        CompactFitnessMode::UuzV6 => FITNESS_V6_VERSION,
+        CompactFitnessMode::UuzV7 => FITNESS_V7_VERSION,
+    };
     let weights_v2 = ProxyWeightsV2::default();
     let weights_v3 = ProxyWeightsV3::default();
     let weights_v4 = ProxyWeightsV4::default();
@@ -799,7 +847,7 @@ pub fn run_simple_comparison(
         ..ContextPolicy::default()
     };
 
-    let per_pair: Vec<(usize, Vec<CompactRunResult>)> = std::thread::scope(|scope| {
+    let per_pair: Vec<(usize, Vec<SimpleRunRecord>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = pairs
             .iter()
             .map(|pair| {
@@ -810,6 +858,46 @@ pub fn run_simple_comparison(
                     let compact_n = compact_space.len();
                     let mut cache = RenderCache::default();
                     let mut runs = Vec::new();
+                    let mut record = |method, seed| {
+                        let (hits, misses) = (cache.hits, cache.misses);
+                        let run = run_simple_method(
+                            method,
+                            pair,
+                            &ctx,
+                            &compact_space,
+                            build_ms,
+                            budget_b,
+                            seed,
+                            mode,
+                            &weights_v2,
+                            &weights_v3,
+                            &weights_v4,
+                            &weights_v5,
+                            &weights_v6,
+                            nkd_student,
+                            policy,
+                            &mut cache,
+                        );
+                        let hits = cache.hits - hits;
+                        let requests = hits + (cache.misses - misses);
+                        runs.push(SimpleRunRecord {
+                            budget_b,
+                            analysis_version: ANALYSIS_VERSION,
+                            renderer_version: RENDERER_VERSION,
+                            fitness_version,
+                            continuity_objective_weights: (mode == CompactFitnessMode::UuzV7)
+                                .then_some(nkd_student.objective_weights),
+                            cache_hit_rate: hits as f64 / requests.max(1) as f64,
+                            continuity_costs: (mode == CompactFitnessMode::UuzV7).then(|| {
+                                crate::alice::continuity::continuity_features(
+                                    &run.best.plan,
+                                    ctx.outgoing,
+                                    ctx.incoming,
+                                )
+                            }),
+                            run,
+                        });
+                    };
 
                     // Tier 1 (0-search deterministic, ~1 ms, 1 render) + deterministic TwoStageTopK:
                     for det in [
@@ -820,24 +908,7 @@ pub fn run_simple_comparison(
                         SimpleMethod::MeloXGrid,
                         SimpleMethod::TwoStageTopK,
                     ] {
-                        runs.push(run_simple_method(
-                            det,
-                            pair,
-                            &ctx,
-                            &compact_space,
-                            build_ms,
-                            budget_b,
-                            seeds[0],
-                            mode,
-                            &weights_v2,
-                            &weights_v3,
-                            &weights_v4,
-                            &weights_v5,
-                            &weights_v6,
-                            nkd_student,
-                            policy,
-                            &mut cache,
-                        ));
+                        record(det, seeds[0]);
                     }
 
                     // Tier 2 stochastic search under identical small budget B:
@@ -849,24 +920,7 @@ pub fn run_simple_comparison(
                         SimpleMethod::UuzNkdHeo,
                     ] {
                         for &seed in seeds {
-                            runs.push(run_simple_method(
-                                stoch,
-                                pair,
-                                &ctx,
-                                &compact_space,
-                                build_ms,
-                                budget_b,
-                                seed,
-                                mode,
-                                &weights_v2,
-                                &weights_v3,
-                                &weights_v4,
-                                &weights_v5,
-                                &weights_v6,
-                                nkd_student,
-                                policy,
-                                &mut cache,
-                            ));
+                            record(stoch, seed);
                         }
                     }
 
@@ -879,7 +933,15 @@ pub fn run_simple_comparison(
 
     let mean_compact_space_n =
         per_pair.iter().map(|(n, _)| *n as f64).sum::<f64>() / per_pair.len().max(1) as f64;
-    let all_runs: Vec<CompactRunResult> = per_pair.into_iter().flat_map(|(_, r)| r).collect();
+    fs::create_dir_all(out_dir)?;
+    let mut writer = BufWriter::new(File::create(out_dir.join("simple_runs.jsonl"))?);
+    let mut all_runs = Vec::new();
+    for record in per_pair.into_iter().flat_map(|(_, r)| r) {
+        serde_json::to_writer(&mut writer, &record)?;
+        writeln!(writer)?;
+        all_runs.push(record.run);
+    }
+    writer.flush()?;
 
     let methods_order = [
         SimpleMethod::TimeCrossfade,
@@ -940,8 +1002,7 @@ pub fn run_simple_comparison(
         });
     }
 
-    // Export blinded uniform-length WAV clips for EVERY method on EVERY pair so an independent
-    // ML audio judge (YAMNet + DNSMOS + waveform psychoacoustics) can evaluate them blindly!
+    // Export a common listening window for all methods on each pair.
     let clips_dir = out_dir.join("ml_blind_clips");
     fs::create_dir_all(&clips_dir)?;
     let mut rng = DeterministicRng::new(2026_1214 ^ 0xF011_A001);
@@ -963,77 +1024,110 @@ pub fn run_simple_comparison(
             representative.push((m, median_run));
         }
 
-        let max_fade = representative
+        let rate = f64::from(pair.format.sample_rate);
+        let fade_frames = |plan: &CrossfadePlan| ((plan.duration * rate).round() as usize).max(1);
+        let frames_from_onset = representative
             .iter()
-            .map(|(_, r)| r.best.plan.duration)
-            .fold(0.0f64, f64::max);
-        let lead_secs = 6.0;
-        let common_total_secs = (lead_secs + max_fade + 6.0).min(38.0);
-        let render_policy = ContextPolicy {
-            lead_seconds: lead_secs,
-            min_tail_seconds: 6.0,
-            target_total_seconds: Some(common_total_secs),
-            render_isolated_decks: false,
-            keep_pcm: true,
-        };
-
+            .map(|(_, run)| {
+                let tail = run
+                    .best
+                    .metrics
+                    .tail_frames
+                    .max((policy.min_tail_seconds * rate).round() as usize);
+                fade_frames(&run.best.plan) + tail
+            })
+            .max()
+            .context("no representative runs for blind export")?;
+        let mut arms = Vec::with_capacity(representative.len());
+        let mut common_lead = (policy.lead_seconds * rate).round() as usize;
         for (m, run) in representative {
+            // Subtract integer frame counts before converting to seconds. Rounding
+            // a floating-point fade and tail separately can change the total by one.
+            let tail_frames = frames_from_onset - fade_frames(&run.best.plan);
+            let render_policy = ContextPolicy {
+                min_tail_seconds: tail_frames as f64 / rate,
+                render_isolated_decks: false,
+                keep_pcm: true,
+                ..policy
+            };
             let rendered = render_candidate(pair, &run.best.plan, pair.format, render_policy);
-            if let Some(pcm) = rendered.pcm {
-                let blind_id = format!("b_{:08x}", rng.next_u64() as u32);
-                let rel_path = format!("ml_blind_clips/{blind_id}.wav");
-                let sha = write_wav_16bit(
-                    &out_dir.join(&rel_path),
-                    &pcm,
-                    pair.format.sample_rate,
-                    pair.format.channels,
-                )?;
-                let actual_total = pcm.len() as f64
-                    / pair.format.channels as f64
-                    / f64::from(pair.format.sample_rate);
-                blind_clips.push(SimpleArmClip {
-                    pair_id: pair.pair_id.clone(),
-                    stratum: pair.stratum.clone(),
-                    method: m,
-                    blind_id,
-                    wav_path: rel_path,
-                    wav_sha256: sha,
-                    lead_secs: rendered.metrics.lead_frames as f64
-                        / f64::from(pair.format.sample_rate),
-                    fade_secs: rendered.metrics.fade_frames as f64
-                        / f64::from(pair.format.sample_rate),
-                    total_secs: actual_total,
-                    planning_ms: run.planning_ms,
-                    unique_rendered: run.unique_rendered,
-                    total_wall_ms: run.total_wall_ms,
-                    j_proxy_v2: run.best.j_proxy_v2,
-                    pair_score_total: run.best.pair_score_total,
-                    beat_synced: run.best.plan.beat_synced,
-                    beat_phase_rms_ms: run.best.metrics.beat_phase_error_rms_ms,
-                    low_clash_secs: run.best.metrics.low_clash_secs,
-                    max_dip_db: run.best.metrics.max_dip_db,
-                    max_bump_db: run.best.metrics.max_bump_db,
-                    post_step_db: run.best.metrics.post_completion_step_db,
-                    limiter_max_reduction_db: run.best.metrics.limiter_max_reduction_db,
-                    safety_passed: run.best.metrics.safety_passed,
-                    safety_failures: run.best.metrics.safety_failures.clone(),
-                    style: format!("{:?}", run.best.plan.style),
-                    rendered_harmonic_clash: run.best.metrics.rendered_harmonic_clash,
-                    rendered_groove_alignment: run.best.metrics.rendered_groove_alignment,
-                    rendered_groove_active: run.best.metrics.rendered_groove_active,
-                    camelot_relation: format!("{:?}", run.best.metrics.camelot_relation),
-                    phrase_alignment_score: run.best.metrics.phrase_alignment_score,
-                    warp_intervention_cost: run.best.metrics.warp_intervention_cost,
-                    rendered_lead_clash: run.best.metrics.rendered_lead_clash,
-                    texture_opening_score: run.best.metrics.texture_opening_score,
-                    plan_start_a_secs: run.best.plan.start_time,
-                    plan_entry_b_secs: run.best.plan.incoming_start,
-                    plan_outgoing_rate: run.best.plan.outgoing_rate,
-                    plan_incoming_rate: run.best.plan.incoming_rate,
-                    plan_incoming_gain: run.best.plan.incoming_gain_adjustment,
-                    plan_has_bass_swap: run.best.plan.bass_swap.is_some(),
-                });
-            }
+            let metrics = rendered.metrics;
+            let pcm = rendered.pcm.with_context(|| {
+                format!(
+                    "blind export {} {m:?} has no PCM: {:?}",
+                    pair.pair_id, rendered.status
+                )
+            })?;
+            ensure!(
+                metrics.source_accounting_ok
+                    && metrics.b_source_frames_consumed >= frames_from_onset,
+                "blind export {} {m:?} has insufficient source audio: {:?}",
+                pair.pair_id,
+                rendered.status
+            );
+            common_lead = common_lead.min(metrics.lead_frames);
+            arms.push((m, run, metrics, pcm));
+        }
+        for (m, run, metrics, pcm) in arms {
+            let pcm = aligned_clip(
+                &pcm,
+                pair.format.channels,
+                metrics.lead_frames,
+                common_lead,
+                frames_from_onset,
+            )
+            .with_context(|| format!("blind export {} {m:?}", pair.pair_id))?;
+            let blind_id = format!("b_{:08x}", rng.next_u64() as u32);
+            let rel_path = format!("ml_blind_clips/{blind_id}.wav");
+            let sha = write_wav_16bit(
+                &out_dir.join(&rel_path),
+                pcm,
+                pair.format.sample_rate,
+                pair.format.channels,
+            )?;
+            let actual_total =
+                pcm.len() as f64 / pair.format.channels as f64 / f64::from(pair.format.sample_rate);
+            blind_clips.push(SimpleArmClip {
+                pair_id: pair.pair_id.clone(),
+                stratum: pair.stratum.clone(),
+                method: m,
+                seed: run.seed,
+                blind_id,
+                wav_path: rel_path,
+                wav_sha256: sha,
+                lead_secs: common_lead as f64 / rate,
+                fade_secs: metrics.fade_frames as f64 / rate,
+                total_secs: actual_total,
+                planning_ms: run.planning_ms,
+                unique_rendered: run.unique_rendered,
+                total_wall_ms: run.total_wall_ms,
+                j_proxy_v2: run.best.j_proxy_v2,
+                pair_score_total: run.best.pair_score_total,
+                beat_synced: run.best.plan.beat_synced,
+                beat_phase_rms_ms: run.best.metrics.beat_phase_error_rms_ms,
+                low_clash_secs: run.best.metrics.low_clash_secs,
+                max_dip_db: run.best.metrics.max_dip_db,
+                max_bump_db: run.best.metrics.max_bump_db,
+                post_step_db: run.best.metrics.post_completion_step_db,
+                limiter_max_reduction_db: run.best.metrics.limiter_max_reduction_db,
+                safety_passed: run.best.metrics.safety_passed,
+                safety_failures: run.best.metrics.safety_failures.clone(),
+                style: format!("{:?}", run.best.plan.style),
+                rendered_harmonic_clash: run.best.metrics.rendered_harmonic_clash,
+                rendered_groove_alignment: run.best.metrics.rendered_groove_alignment,
+                rendered_groove_active: run.best.metrics.rendered_groove_active,
+                camelot_relation: format!("{:?}", run.best.metrics.camelot_relation),
+                phrase_alignment_score: run.best.metrics.phrase_alignment_score,
+                warp_intervention_cost: run.best.metrics.warp_intervention_cost,
+                rendered_lead_clash: run.best.metrics.rendered_lead_clash,
+                texture_opening_score: run.best.metrics.texture_opening_score,
+                plan_start_a_secs: run.best.plan.start_time,
+                plan_entry_b_secs: run.best.plan.incoming_start,
+                plan_outgoing_rate: run.best.plan.outgoing_rate,
+                plan_incoming_rate: run.best.plan.incoming_rate,
+                plan_incoming_gain: run.best.plan.incoming_gain_adjustment,
+                plan_has_bass_swap: run.best.plan.bass_swap.is_some(),
+            });
         }
     }
 
@@ -1045,10 +1139,857 @@ pub fn run_simple_comparison(
         blind_clips,
     };
 
-    fs::create_dir_all(out_dir)?;
     fs::write(
         out_dir.join("simple_comparison.json"),
         serde_json::to_string_pretty(&report)?,
     )?;
     Ok(report)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactGaComputeProfileRun {
+    pub pair_id: String,
+    pub artist_group_id: String,
+    pub seed: u64,
+    pub best_j7: f64,
+    pub search_non_render_wall_ms: f64,
+    pub operator_wall_ms: f64,
+    pub actual_renderer_calls: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactGaPairReference {
+    pub pair_id: String,
+    pub stratum: String,
+    pub artist_group_id: String,
+    pub compact_space_n: usize,
+    #[serde(default)]
+    pub compact_space_sha256: String,
+    pub compact_space_build_ms: f64,
+    pub reference_candidate_n: usize,
+    pub reference_render_attempts: usize,
+    pub reference_cache_hits: usize,
+    pub reference_wall_ms: f64,
+    pub reference_best_j7: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactGaAblationRun {
+    pub pair_id: String,
+    pub stratum: String,
+    pub artist_group_id: String,
+    pub seed: u64,
+    pub reference_best_j7: f64,
+    pub numeric_regret: f64,
+    pub structured_regret: f64,
+    pub paired_delta_j7: f64,
+    pub numeric: CompactRunResult,
+    pub structured: CompactRunResult,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactGaAblationSummary {
+    pub paired_runs: usize,
+    pub structured_wins: usize,
+    pub ties: usize,
+    pub numeric_wins: usize,
+    pub mean_numeric_j7: f64,
+    pub mean_structured_j7: f64,
+    pub mean_paired_delta_j7: f64,
+    pub mean_numeric_regret: f64,
+    pub mean_structured_regret: f64,
+    pub p90_numeric_regret: f64,
+    pub p90_structured_regret: f64,
+    pub mean_numeric_operator_wall_ms: f64,
+    pub mean_structured_operator_wall_ms: f64,
+    pub mean_numeric_actual_renderer_calls: f64,
+    pub mean_structured_actual_renderer_calls: f64,
+    pub numeric_rendered_safety_passes: usize,
+    pub numeric_rendered_safety_failures: usize,
+    pub structured_rendered_safety_passes: usize,
+    pub structured_rendered_safety_failures: usize,
+    pub structured_typed_valid: usize,
+    pub structured_typed_rejected: usize,
+    pub structured_duplicate_proposals: usize,
+    pub structured_projected_to_compact_space: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactGaPairSummary {
+    pub pair_id: String,
+    pub stratum: String,
+    pub artist_group_id: String,
+    pub paired_runs: usize,
+    pub structured_wins: usize,
+    pub ties: usize,
+    pub numeric_wins: usize,
+    pub mean_numeric_j7: f64,
+    pub mean_structured_j7: f64,
+    pub mean_paired_delta_j7: f64,
+    pub mean_numeric_regret: f64,
+    pub mean_structured_regret: f64,
+    pub max_numeric_regret: f64,
+    pub max_structured_regret: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactGaArtistGroupSummary {
+    pub artist_group_id: String,
+    pub pair_n: usize,
+    pub paired_runs: usize,
+    pub structured_wins: usize,
+    pub ties: usize,
+    pub numeric_wins: usize,
+    pub mean_paired_delta_j7: f64,
+    pub mean_numeric_regret: f64,
+    pub mean_structured_regret: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactGaAblationReport {
+    pub experiment: String,
+    pub fitness_version: String,
+    pub analysis_version: String,
+    pub renderer_version: String,
+    pub manifest_sha256: String,
+    pub student_version: String,
+    pub objective_weights: [f64; 5],
+    pub budget_b: usize,
+    pub compute_cap_ms: f64,
+    pub compute_cap_rule: String,
+    /// Process-wide OS high-water resident working set in bytes, if available.
+    /// Includes shared preparation and all experiment phases, so it is not an
+    /// algorithm-specific memory measurement.
+    #[serde(default)]
+    pub process_peak_working_set_bytes: Option<u64>,
+    pub common_pair_preparation_wall_ms: f64,
+    pub seeds: Vec<u64>,
+    pub tuning_pair_n: usize,
+    pub artist_group_n: usize,
+    pub profile_runs: Vec<CompactGaComputeProfileRun>,
+    pub pair_references: Vec<CompactGaPairReference>,
+    #[serde(default)]
+    pub reference_total_render_attempts: usize,
+    #[serde(default)]
+    pub reference_total_cache_hits: usize,
+    #[serde(default)]
+    pub reference_total_wall_ms: f64,
+    #[serde(default)]
+    pub reference_reused: bool,
+    #[serde(default)]
+    pub reference_source_report_sha256: Option<String>,
+    #[serde(default)]
+    pub reference_render_attempts_avoided: usize,
+    #[serde(default)]
+    pub reference_wall_ms_avoided: f64,
+    pub runs: Vec<CompactGaAblationRun>,
+    pub pair_summaries: Vec<CompactGaPairSummary>,
+    pub worst_pair_by_mean_structured_regret: Option<String>,
+    pub summary: CompactGaAblationSummary,
+    pub artist_group_summaries: Vec<CompactGaArtistGroupSummary>,
+}
+
+fn mean(values: impl IntoIterator<Item = f64>) -> f64 {
+    let values: Vec<f64> = values.into_iter().collect();
+    values.iter().sum::<f64>() / values.len().max(1) as f64
+}
+
+fn percentile(mut values: Vec<f64>, quantile: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    let rank = (quantile.clamp(0.0, 1.0) * values.len() as f64).ceil() as usize;
+    values[rank.saturating_sub(1).min(values.len() - 1)]
+}
+
+fn compact_space_sha256(
+    compact_space: &BTreeMap<CanonicalKey, DecodedCandidate>,
+) -> Result<String> {
+    let keys: Vec<&CanonicalKey> = compact_space.keys().collect();
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&keys)?)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_compact_ga_ablation(
+    pairs: &[PreparedPairSources],
+    config: &AutoMixConfig,
+    budget_b: usize,
+    seeds: &[u64],
+    mode: CompactFitnessMode,
+    nkd_student: &NkdStudentModel,
+    manifest_sha256: &str,
+    artist_group_ids: &BTreeMap<String, String>,
+    requested_compute_cap_ms: Option<f64>,
+    common_pair_preparation_wall_ms: f64,
+    out_dir: &Path,
+    reference_report_path: Option<&Path>,
+) -> Result<CompactGaAblationReport> {
+    ensure!(
+        mode == CompactFitnessMode::UuzV7,
+        "CompactGA ablation requires frozen J7"
+    );
+    ensure!(
+        !pairs.is_empty(),
+        "CompactGA ablation requires tuning pairs"
+    );
+    ensure!(
+        seeds.len() >= 10,
+        "CompactGA ablation requires at least 10 fixed seeds"
+    );
+    ensure!(
+        budget_b > 0,
+        "CompactGA ablation requires a positive render budget"
+    );
+    ensure!(
+        requested_compute_cap_ms.is_none_or(|cap| cap.is_finite() && cap > 0.0),
+        "compute cap must be finite and positive"
+    );
+    ensure!(
+        pairs
+            .iter()
+            .all(|pair| artist_group_ids.contains_key(&pair.pair_id)),
+        "missing artist group assignment for a tuning pair"
+    );
+
+    let cached_reference = if let Some(path) = reference_report_path {
+        let bytes = fs::read(path)
+            .with_context(|| format!("read full-reference report {}", path.display()))?;
+        let cached: CompactGaAblationReport = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse full-reference report {}", path.display()))?;
+        ensure!(
+            cached.experiment == "compact_ga_numeric_vs_structure_aware_v1"
+                && cached.manifest_sha256 == manifest_sha256
+                && cached.fitness_version == FITNESS_V7_VERSION
+                && cached.analysis_version == ANALYSIS_VERSION
+                && cached.renderer_version == RENDERER_VERSION
+                && cached.student_version == nkd_student.version
+                && cached.objective_weights == nkd_student.objective_weights,
+            "full-reference report provenance does not match this run"
+        );
+        let pair_ids: BTreeSet<_> = pairs.iter().map(|pair| pair.pair_id.as_str()).collect();
+        let reference_pair_ids: BTreeSet<_> = cached
+            .pair_references
+            .iter()
+            .map(|reference| reference.pair_id.as_str())
+            .collect();
+        ensure!(
+            pair_ids == reference_pair_ids
+                && cached.pair_references.len() == reference_pair_ids.len(),
+            "full-reference report pair IDs do not match this tuning manifest"
+        );
+        let report_sha256 = format!("{:x}", Sha256::digest(bytes));
+        Some((cached, report_sha256))
+    } else {
+        None
+    };
+
+    let weights_v2 = ProxyWeightsV2::default();
+    let weights_v3 = ProxyWeightsV3::default();
+    let weights_v4 = ProxyWeightsV4::default();
+    let weights_v5 = ProxyWeightsV5::default();
+    let weights_v6 = ProxyWeightsV6::default();
+    let policy = ContextPolicy {
+        keep_pcm: false,
+        render_isolated_decks: true,
+        ..ContextPolicy::default()
+    };
+
+    let mut profile_runs = Vec::with_capacity(pairs.len() * seeds.len());
+    eprintln!(
+        "compact-ga-ablation phase=profile pair_n={} seeds_per_pair={}",
+        pairs.len(),
+        seeds.len()
+    );
+    for (pair_index, pair) in pairs.iter().enumerate() {
+        let ctx = PairPlanningContext::build(config, &pair.analysis_a, &pair.analysis_b);
+        let (compact_space, build_ms) = build_compact_space(&ctx);
+        ensure!(
+            !compact_space.is_empty(),
+            "empty compact candidate space for pair {}",
+            pair.pair_id
+        );
+        for &seed in seeds {
+            let mut cache = RenderCache::default();
+            let run = run_simple_method(
+                SimpleMethod::CompactGa,
+                pair,
+                &ctx,
+                &compact_space,
+                build_ms,
+                budget_b,
+                seed,
+                mode,
+                &weights_v2,
+                &weights_v3,
+                &weights_v4,
+                &weights_v5,
+                &weights_v6,
+                nkd_student,
+                policy,
+                &mut cache,
+            );
+            let stats = run
+                .compact_ga_stats
+                .as_ref()
+                .context("missing CompactGA compute telemetry")?;
+            profile_runs.push(CompactGaComputeProfileRun {
+                pair_id: pair.pair_id.clone(),
+                artist_group_id: artist_group_ids[&pair.pair_id].clone(),
+                seed,
+                best_j7: run.best.j_proxy_v2,
+                search_non_render_wall_ms: stats.search_non_render_wall_ms,
+                operator_wall_ms: stats.operator_wall_ms,
+                actual_renderer_calls: stats.actual_renderer_calls,
+            });
+        }
+        eprintln!(
+            "compact-ga-ablation phase=profile completed_pair={}/{}",
+            pair_index + 1,
+            pairs.len()
+        );
+    }
+
+    let (compute_cap_ms, compute_cap_rule) = if let Some(cap) = requested_compute_cap_ms {
+        (cap, "explicit command-line value".to_string())
+    } else {
+        let p90 = percentile(
+            profile_runs
+                .iter()
+                .map(|run| run.operator_wall_ms)
+                .collect(),
+            0.90,
+        );
+        (
+            (p90 * 1.10).max(0.01),
+            "1.10 times the tuning-only numeric CompactGA operator-time P90 profile".to_string(),
+        )
+    };
+    eprintln!(
+        "compact-ga-ablation phase=ablation_config compute_cap_ms={compute_cap_ms:.3} seeds={} budget_b={budget_b}",
+        seeds.len()
+    );
+
+    let mut pair_references = Vec::with_capacity(pairs.len());
+    let mut runs = Vec::with_capacity(pairs.len() * seeds.len());
+    for (pair_index, pair) in pairs.iter().enumerate() {
+        let ctx = PairPlanningContext::build(config, &pair.analysis_a, &pair.analysis_b);
+        let (compact_space, build_ms) = build_compact_space(&ctx);
+        let compact_space_digest = compact_space_sha256(&compact_space)?;
+        let mut reference_cache = RenderCache::default();
+        let reference_started = Instant::now();
+        let mut reference_progress = |completed: usize, total: usize| {
+            if completed.is_multiple_of(250) || completed == total {
+                eprintln!(
+                    "compact-ga-ablation phase=reference pair={}/{} rendered_candidates={completed}/{total}",
+                    pair_index + 1,
+                    pairs.len()
+                );
+            }
+        };
+        let (
+            reference_best_j7,
+            reference_candidate_n,
+            reference_render_attempts,
+            reference_cache_hits,
+            reference_wall_ms,
+        ) = if let Some((cached, _)) = cached_reference.as_ref() {
+            let cached_pair = cached
+                .pair_references
+                .iter()
+                .find(|reference| reference.pair_id == pair.pair_id)
+                .context("missing pair in cached full-reference report")?;
+            ensure!(
+                cached_pair.compact_space_n == compact_space.len()
+                    && (cached_pair.compact_space_sha256.is_empty()
+                        || cached_pair.compact_space_sha256 == compact_space_digest)
+                    && cached_pair.reference_candidate_n >= compact_space.len()
+                    && cached_pair.reference_best_j7.is_finite(),
+                "cached full-reference candidate space does not match pair {}",
+                pair.pair_id
+            );
+            eprintln!(
+                "compact-ga-ablation phase=reference reused_pair={}/{} candidate_n={} source_attempts={}",
+                pair_index + 1,
+                pairs.len(),
+                compact_space.len(),
+                cached_pair.reference_render_attempts
+            );
+            (
+                cached_pair.reference_best_j7,
+                cached_pair.reference_candidate_n,
+                cached_pair.reference_render_attempts,
+                cached_pair.reference_cache_hits,
+                cached_pair.reference_wall_ms,
+            )
+        } else {
+            eprintln!(
+                "compact-ga-ablation phase=reference pair={}/{} candidate_n={}",
+                pair_index + 1,
+                pairs.len(),
+                compact_space.len()
+            );
+            let compact_reference = run_simple_method_with_progress(
+                SimpleMethod::CompactRandom,
+                pair,
+                &ctx,
+                &compact_space,
+                build_ms,
+                compact_space.len(),
+                0,
+                mode,
+                &weights_v2,
+                &weights_v3,
+                &weights_v4,
+                &weights_v5,
+                &weights_v6,
+                nkd_student,
+                policy,
+                &mut reference_cache,
+                &mut reference_progress,
+            );
+            let current_reference = run_simple_method(
+                SimpleMethod::CurrentPlanner,
+                pair,
+                &ctx,
+                &compact_space,
+                build_ms,
+                1,
+                0,
+                mode,
+                &weights_v2,
+                &weights_v3,
+                &weights_v4,
+                &weights_v5,
+                &weights_v6,
+                nkd_student,
+                policy,
+                &mut reference_cache,
+            );
+            let folia_reference = run_simple_method(
+                SimpleMethod::FoliaSimple,
+                pair,
+                &ctx,
+                &compact_space,
+                build_ms,
+                1,
+                0,
+                mode,
+                &weights_v2,
+                &weights_v3,
+                &weights_v4,
+                &weights_v5,
+                &weights_v6,
+                nkd_student,
+                policy,
+                &mut reference_cache,
+            );
+            let reference_best_j7 = compact_reference
+                .best
+                .j_proxy_v2
+                .min(current_reference.best.j_proxy_v2)
+                .min(folia_reference.best.j_proxy_v2);
+            let mut reference_keys: BTreeSet<_> = compact_space.keys().cloned().collect();
+            reference_keys.insert(current_reference.best.canonical_key.clone());
+            reference_keys.insert(folia_reference.best.canonical_key.clone());
+            let reference_wall_ms = reference_started.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "compact-ga-ablation phase=reference completed_pair={}/{} reference_candidates={} render_attempts={} cache_hits={} wall_s={:.2}",
+                pair_index + 1,
+                pairs.len(),
+                reference_keys.len(),
+                reference_cache.misses,
+                reference_cache.hits,
+                reference_wall_ms / 1000.0
+            );
+            (
+                reference_best_j7,
+                reference_keys.len(),
+                reference_cache.misses,
+                reference_cache.hits,
+                reference_wall_ms,
+            )
+        };
+        pair_references.push(CompactGaPairReference {
+            pair_id: pair.pair_id.clone(),
+            stratum: pair.stratum.clone(),
+            artist_group_id: artist_group_ids[&pair.pair_id].clone(),
+            compact_space_n: compact_space.len(),
+            compact_space_sha256: compact_space_digest,
+            compact_space_build_ms: build_ms,
+            reference_candidate_n,
+            reference_render_attempts,
+            reference_cache_hits,
+            reference_wall_ms,
+            reference_best_j7,
+        });
+
+        for (seed_index, &seed) in seeds.iter().enumerate() {
+            let mut numeric_cache = RenderCache::default();
+            let numeric = run_simple_method_with_compute_cap(
+                SimpleMethod::CompactGa,
+                pair,
+                &ctx,
+                &compact_space,
+                build_ms,
+                budget_b,
+                seed,
+                mode,
+                &weights_v2,
+                &weights_v3,
+                &weights_v4,
+                &weights_v5,
+                &weights_v6,
+                nkd_student,
+                policy,
+                &mut numeric_cache,
+                Some(compute_cap_ms),
+            );
+            let mut structured_cache = RenderCache::default();
+            let structured = run_simple_method_with_compute_cap(
+                SimpleMethod::CompactGaStructured,
+                pair,
+                &ctx,
+                &compact_space,
+                build_ms,
+                budget_b,
+                seed,
+                mode,
+                &weights_v2,
+                &weights_v3,
+                &weights_v4,
+                &weights_v5,
+                &weights_v6,
+                nkd_student,
+                policy,
+                &mut structured_cache,
+                Some(compute_cap_ms),
+            );
+            let numeric_regret = (numeric.best.j_proxy_v2 - reference_best_j7).max(0.0);
+            let structured_regret = (structured.best.j_proxy_v2 - reference_best_j7).max(0.0);
+            runs.push(CompactGaAblationRun {
+                pair_id: pair.pair_id.clone(),
+                stratum: pair.stratum.clone(),
+                artist_group_id: artist_group_ids[&pair.pair_id].clone(),
+                seed,
+                reference_best_j7,
+                numeric_regret,
+                structured_regret,
+                paired_delta_j7: structured.best.j_proxy_v2 - numeric.best.j_proxy_v2,
+                numeric,
+                structured,
+            });
+            eprintln!(
+                "compact-ga-ablation phase=paired_search pair={}/{} seed={}/{}",
+                pair_index + 1,
+                pairs.len(),
+                seed_index + 1,
+                seeds.len()
+            );
+        }
+        eprintln!(
+            "compact-ga-ablation phase=paired_search completed_pair={}/{} completed_runs={}/{}",
+            pair_index + 1,
+            pairs.len(),
+            runs.len(),
+            pairs.len() * seeds.len()
+        );
+    }
+
+    let numeric_j7: Vec<f64> = runs.iter().map(|run| run.numeric.best.j_proxy_v2).collect();
+    let structured_j7: Vec<f64> = runs
+        .iter()
+        .map(|run| run.structured.best.j_proxy_v2)
+        .collect();
+    let numeric_regret: Vec<f64> = runs.iter().map(|run| run.numeric_regret).collect();
+    let structured_regret: Vec<f64> = runs.iter().map(|run| run.structured_regret).collect();
+    let structured_typed_valid = runs
+        .iter()
+        .filter_map(|run| run.structured.compact_ga_stats.as_ref())
+        .map(|stats| stats.typed_genomes_valid)
+        .sum();
+    let structured_typed_rejected = runs
+        .iter()
+        .filter_map(|run| run.structured.compact_ga_stats.as_ref())
+        .map(|stats| stats.typed_genomes_rejected)
+        .sum();
+    let structured_duplicate_proposals = runs
+        .iter()
+        .filter_map(|run| run.structured.compact_ga_stats.as_ref())
+        .map(|stats| stats.duplicate_genome_proposals)
+        .sum();
+    let structured_projected_to_compact_space = runs
+        .iter()
+        .filter_map(|run| run.structured.compact_ga_stats.as_ref())
+        .map(|stats| stats.projected_to_compact_space)
+        .sum();
+    let mut structured_wins = 0;
+    let mut numeric_wins = 0;
+    let mut ties = 0;
+    for run in &runs {
+        match run
+            .structured
+            .best
+            .j_proxy_v2
+            .total_cmp(&run.numeric.best.j_proxy_v2)
+        {
+            Ordering::Less => structured_wins += 1,
+            Ordering::Greater => numeric_wins += 1,
+            Ordering::Equal => ties += 1,
+        }
+    }
+    let summary = CompactGaAblationSummary {
+        paired_runs: runs.len(),
+        structured_wins,
+        ties,
+        numeric_wins,
+        mean_numeric_j7: mean(numeric_j7),
+        mean_structured_j7: mean(structured_j7),
+        mean_paired_delta_j7: mean(runs.iter().map(|run| run.paired_delta_j7)),
+        mean_numeric_regret: mean(numeric_regret.iter().copied()),
+        mean_structured_regret: mean(structured_regret.iter().copied()),
+        p90_numeric_regret: percentile(numeric_regret, 0.90),
+        p90_structured_regret: percentile(structured_regret, 0.90),
+        mean_numeric_operator_wall_ms: mean(runs.iter().filter_map(|run| {
+            run.numeric
+                .compact_ga_stats
+                .as_ref()
+                .map(|stats| stats.operator_wall_ms)
+        })),
+        mean_structured_operator_wall_ms: mean(runs.iter().filter_map(|run| {
+            run.structured
+                .compact_ga_stats
+                .as_ref()
+                .map(|stats| stats.operator_wall_ms)
+        })),
+        mean_numeric_actual_renderer_calls: mean(runs.iter().filter_map(|run| {
+            run.numeric
+                .compact_ga_stats
+                .as_ref()
+                .map(|stats| stats.actual_renderer_calls as f64)
+        })),
+        mean_structured_actual_renderer_calls: mean(runs.iter().filter_map(|run| {
+            run.structured
+                .compact_ga_stats
+                .as_ref()
+                .map(|stats| stats.actual_renderer_calls as f64)
+        })),
+        numeric_rendered_safety_passes: runs
+            .iter()
+            .filter_map(|run| run.numeric.compact_ga_stats.as_ref())
+            .map(|stats| stats.rendered_safety_passes)
+            .sum(),
+        numeric_rendered_safety_failures: runs
+            .iter()
+            .filter_map(|run| run.numeric.compact_ga_stats.as_ref())
+            .map(|stats| stats.rendered_safety_failures)
+            .sum(),
+        structured_rendered_safety_passes: runs
+            .iter()
+            .filter_map(|run| run.structured.compact_ga_stats.as_ref())
+            .map(|stats| stats.rendered_safety_passes)
+            .sum(),
+        structured_rendered_safety_failures: runs
+            .iter()
+            .filter_map(|run| run.structured.compact_ga_stats.as_ref())
+            .map(|stats| stats.rendered_safety_failures)
+            .sum(),
+        structured_typed_valid,
+        structured_typed_rejected,
+        structured_duplicate_proposals,
+        structured_projected_to_compact_space,
+    };
+    let mut grouped_pair_runs: BTreeMap<String, Vec<&CompactGaAblationRun>> = BTreeMap::new();
+    for run in &runs {
+        grouped_pair_runs
+            .entry(run.pair_id.clone())
+            .or_default()
+            .push(run);
+    }
+    let pair_summaries: Vec<CompactGaPairSummary> = grouped_pair_runs
+        .into_iter()
+        .map(|(pair_id, pair_runs)| {
+            let first = pair_runs[0];
+            let mut pair_wins = 0;
+            let mut pair_ties = 0;
+            let mut pair_losses = 0;
+            for run in &pair_runs {
+                match run
+                    .structured
+                    .best
+                    .j_proxy_v2
+                    .total_cmp(&run.numeric.best.j_proxy_v2)
+                {
+                    Ordering::Less => pair_wins += 1,
+                    Ordering::Greater => pair_losses += 1,
+                    Ordering::Equal => pair_ties += 1,
+                }
+            }
+            CompactGaPairSummary {
+                pair_id,
+                stratum: first.stratum.clone(),
+                artist_group_id: first.artist_group_id.clone(),
+                paired_runs: pair_runs.len(),
+                structured_wins: pair_wins,
+                ties: pair_ties,
+                numeric_wins: pair_losses,
+                mean_numeric_j7: mean(pair_runs.iter().map(|run| run.numeric.best.j_proxy_v2)),
+                mean_structured_j7: mean(
+                    pair_runs.iter().map(|run| run.structured.best.j_proxy_v2),
+                ),
+                mean_paired_delta_j7: mean(pair_runs.iter().map(|run| run.paired_delta_j7)),
+                mean_numeric_regret: mean(pair_runs.iter().map(|run| run.numeric_regret)),
+                mean_structured_regret: mean(pair_runs.iter().map(|run| run.structured_regret)),
+                max_numeric_regret: pair_runs
+                    .iter()
+                    .map(|run| run.numeric_regret)
+                    .max_by(f64::total_cmp)
+                    .unwrap_or(0.0),
+                max_structured_regret: pair_runs
+                    .iter()
+                    .map(|run| run.structured_regret)
+                    .max_by(f64::total_cmp)
+                    .unwrap_or(0.0),
+            }
+        })
+        .collect::<Vec<_>>();
+    let worst_pair_by_mean_structured_regret = pair_summaries
+        .iter()
+        .max_by(|a, b| {
+            a.mean_structured_regret
+                .total_cmp(&b.mean_structured_regret)
+                .then_with(|| b.pair_id.cmp(&a.pair_id))
+        })
+        .map(|pair| pair.pair_id.clone());
+    let mut grouped_pairs: BTreeMap<String, Vec<&CompactGaPairSummary>> = BTreeMap::new();
+    for pair in &pair_summaries {
+        grouped_pairs
+            .entry(pair.artist_group_id.clone())
+            .or_default()
+            .push(pair);
+    }
+    let artist_group_summaries = grouped_pairs
+        .into_iter()
+        .map(
+            |(artist_group_id, group_pairs)| CompactGaArtistGroupSummary {
+                artist_group_id,
+                pair_n: group_pairs.len(),
+                paired_runs: group_pairs.iter().map(|pair| pair.paired_runs).sum(),
+                structured_wins: group_pairs.iter().map(|pair| pair.structured_wins).sum(),
+                ties: group_pairs.iter().map(|pair| pair.ties).sum(),
+                numeric_wins: group_pairs.iter().map(|pair| pair.numeric_wins).sum(),
+                mean_paired_delta_j7: mean(
+                    group_pairs.iter().map(|pair| pair.mean_paired_delta_j7),
+                ),
+                mean_numeric_regret: mean(group_pairs.iter().map(|pair| pair.mean_numeric_regret)),
+                mean_structured_regret: mean(
+                    group_pairs.iter().map(|pair| pair.mean_structured_regret),
+                ),
+            },
+        )
+        .collect::<Vec<_>>();
+    let reference_reused = cached_reference.is_some();
+    let reference_render_attempts_avoided = cached_reference.as_ref().map_or(0, |(cached, _)| {
+        cached
+            .pair_references
+            .iter()
+            .map(|pair| pair.reference_render_attempts)
+            .sum()
+    });
+    let reference_wall_ms_avoided = cached_reference.as_ref().map_or(0.0, |(cached, _)| {
+        cached
+            .pair_references
+            .iter()
+            .map(|pair| pair.reference_wall_ms)
+            .sum()
+    });
+    let report = CompactGaAblationReport {
+        experiment: "compact_ga_numeric_vs_structure_aware_v1".to_string(),
+        fitness_version: FITNESS_V7_VERSION.to_string(),
+        analysis_version: ANALYSIS_VERSION.to_string(),
+        renderer_version: RENDERER_VERSION.to_string(),
+        manifest_sha256: manifest_sha256.to_string(),
+        student_version: nkd_student.version.clone(),
+        objective_weights: nkd_student.objective_weights,
+        budget_b,
+        compute_cap_ms,
+        compute_cap_rule,
+        process_peak_working_set_bytes: crate::patchouli::resources::process_peak_working_set_bytes(
+        ),
+        common_pair_preparation_wall_ms,
+        seeds: seeds.to_vec(),
+        tuning_pair_n: pairs.len(),
+        artist_group_n: artist_group_summaries.len(),
+        profile_runs,
+        reference_total_render_attempts: if reference_reused {
+            0
+        } else {
+            pair_references
+                .iter()
+                .map(|pair| pair.reference_render_attempts)
+                .sum()
+        },
+        reference_total_cache_hits: if reference_reused {
+            0
+        } else {
+            pair_references
+                .iter()
+                .map(|pair| pair.reference_cache_hits)
+                .sum()
+        },
+        reference_total_wall_ms: if reference_reused {
+            0.0
+        } else {
+            pair_references
+                .iter()
+                .map(|pair| pair.reference_wall_ms)
+                .sum()
+        },
+        reference_reused,
+        reference_source_report_sha256: cached_reference.as_ref().map(|(_, sha256)| sha256.clone()),
+        reference_render_attempts_avoided,
+        reference_wall_ms_avoided,
+        pair_references,
+        runs,
+        pair_summaries,
+        worst_pair_by_mean_structured_regret,
+        summary,
+        artist_group_summaries,
+    };
+    fs::create_dir_all(out_dir)?;
+    fs::write(
+        out_dir.join("compact_ga_ablation.json"),
+        serde_json::to_string_pretty(&report)?,
+    )?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::aligned_clip;
+
+    #[test]
+    fn common_window_aligns_fade_onsets_and_preserves_stereo_levels() {
+        for rate in [44_100, 48_000] {
+            let lead = 6 * rate - 241;
+            let from_onset = 6 * rate + 27 * rate + 1;
+            let mut samples = vec![0.125; (lead + 241 + from_onset) * 2];
+            for extra in [0, 241] {
+                let onset = lead + extra;
+                samples[onset * 2..onset * 2 + 2].copy_from_slice(&[0.375, -0.75]);
+                let clip = aligned_clip(&samples, 2, onset, lead, from_onset).unwrap();
+                assert_eq!(clip.len(), (lead + from_onset) * 2);
+                assert_eq!(&clip[lead * 2..lead * 2 + 2], &[0.375, -0.75]);
+                assert_eq!(clip.last(), Some(&0.125));
+                samples[onset * 2..onset * 2 + 2].fill(0.125);
+            }
+        }
+    }
+
+    #[test]
+    fn common_window_rejects_missing_context_instead_of_padding() {
+        let pcm = [0.0; 20];
+        assert!(aligned_clip(&pcm, 2, 2, 3, 7).is_err());
+        assert!(aligned_clip(&pcm, 2, 3, 3, 8).is_err());
+    }
 }

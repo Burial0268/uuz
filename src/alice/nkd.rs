@@ -4,22 +4,52 @@
 //! Offline Teacher: high-budget real 48 kHz stereo rendering evaluated by `J_uuz` (strictly
 //! disjoint from external Eval v2 / YAMNet judges and strictly trained on artist-disjoint
 //! `tuning` split only).
-//! Runtime Student: ~4 KB pure-arithmetic ensemble of shallow depth-3 decision trees +
+//! Runtime Student: pure-arithmetic ensemble of shallow depth-3 decision trees +
 //! optional ridge linear residual (~2 us/candidate, zero ML runtime dependency).
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuz_saa::{ForegroundAnalysis, TrackAnalysis, camelot_relation};
 
+use super::continuity::continuity_features;
+use super::fitness::{FITNESS_V7_VERSION, V7_BASE_WEIGHTS};
 use crate::reimu::mixer::FadeStyle;
 use crate::reimu::renderer::{
-    compute_phrase_alignment, compute_texture_opening_score, compute_warp_intervention_cost,
+    ANALYSIS_VERSION, compute_phrase_alignment, compute_texture_opening_score,
+    compute_warp_intervention_cost,
 };
 use crate::yukari::plan::{CrossfadePlan, PairScore, Ride};
 
 pub const NKD_FEATURE_DIM: usize = 20;
+pub const V7_FEATURE_NAMES: [&str; 4] = [
+    "intro_loss",
+    "outro_loss",
+    "phrase_cut",
+    "energy_discontinuity",
+];
+pub const V7_FEATURE_DIM: usize = NKD_FEATURE_DIM + V7_FEATURE_NAMES.len();
+pub const V7_MODEL_PATH: &str = "models/uuz_nkd_student_v7.json";
+
+pub fn extract_v7_features(
+    plan: &CrossfadePlan,
+    pair_score: &PairScore,
+    outgoing: &TrackAnalysis,
+    incoming: &TrackAnalysis,
+    effective_end: f64,
+) -> [f64; V7_FEATURE_DIM] {
+    let mut values = [0.0; V7_FEATURE_DIM];
+    values[..NKD_FEATURE_DIM].copy_from_slice(&extract_virtual_features(
+        plan,
+        pair_score,
+        outgoing,
+        incoming,
+        effective_end,
+    ));
+    values[NKD_FEATURE_DIM..].copy_from_slice(&continuity_features(plan, outgoing, incoming));
+    values
+}
 
 pub const NKD_FEATURE_NAMES: [&str; NKD_FEATURE_DIM] = [
     "dur_norm",
@@ -208,7 +238,7 @@ pub fn extract_virtual_features(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NkdTreeNode {
-    /// Feature index `0..20`, or `-1` for a leaf node.
+    /// Zero-based feature index, or `-1` for a leaf node.
     pub feature: i32,
     pub threshold: f64,
     pub value: f64,
@@ -223,14 +253,14 @@ pub struct NkdTree {
 
 impl NkdTree {
     #[inline]
-    pub fn predict(&self, x: &[f64; NKD_FEATURE_DIM]) -> f64 {
+    pub fn predict(&self, x: &[f64]) -> f64 {
         if self.nodes.is_empty() {
             return 0.0;
         }
         let mut idx = 0usize;
         for _ in 0..16 {
             let node = &self.nodes[idx];
-            if node.feature < 0 || (node.feature as usize) >= NKD_FEATURE_DIM {
+            if node.feature < 0 || (node.feature as usize) >= x.len() {
                 return node.value;
             }
             idx = if x[node.feature as usize] <= node.threshold {
@@ -246,13 +276,23 @@ impl NkdTree {
     }
 }
 
-/// Pure-CPU Non-Neural Distilled Student (0 neural weights, ~4 KB serialized).
+/// Pure-CPU Non-Neural Distilled Student (0 neural weights).
 /// Combines a shallow GBDT tree ensemble + Ridge linear predictor distilled offline
 /// strictly on artist-disjoint `tuning` pairs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NkdStudentModel {
     pub version: String,
     pub train_split: String,
+    #[serde(default)]
+    pub fitness_version: String,
+    #[serde(default)]
+    pub analysis_version: String,
+    #[serde(default)]
+    pub feature_names: Vec<String>,
+    #[serde(default = "default_v7_objective_weights")]
+    pub objective_weights: [f64; 5],
+    #[serde(default)]
+    pub training_strategy: String,
     pub base_score: f64,
     pub learning_rate: f64,
     pub trees: Vec<NkdTree>,
@@ -262,6 +302,10 @@ pub struct NkdStudentModel {
     pub feature_std: Vec<f64>,
     /// Blend weight in `[0, 1]`: `w * tree_pred + (1 - w) * linear_pred`.
     pub blend_tree_weight: f64,
+}
+
+fn default_v7_objective_weights() -> [f64; 5] {
+    V7_BASE_WEIGHTS
 }
 
 impl Default for NkdStudentModel {
@@ -284,6 +328,11 @@ impl Default for NkdStudentModel {
         Self {
             version: "uuz_nkd_prior_v0".to_string(),
             train_split: "none".to_string(),
+            fitness_version: String::new(),
+            analysis_version: String::new(),
+            feature_names: Vec::new(),
+            objective_weights: V7_BASE_WEIGHTS,
+            training_strategy: String::new(),
             base_score: 0.25,
             learning_rate: 0.1,
             trees: Vec::new(),
@@ -297,10 +346,62 @@ impl Default for NkdStudentModel {
 }
 
 impl NkdStudentModel {
+    /// Explicit paths and v7 runs must never silently switch to a different teacher.
+    pub fn for_run(path: Option<&Path>, v7: bool) -> Result<Self> {
+        if !v7 && path.is_none() {
+            return Ok(Self::load_or_default(Path::new(
+                "models/uuz_nkd_student.json",
+            )));
+        }
+        let path = path.unwrap_or_else(|| Path::new(V7_MODEL_PATH));
+        let model =
+            Self::load(path).with_context(|| format!("read NKD model {}", path.display()))?;
+        let dim = if v7 { V7_FEATURE_DIM } else { NKD_FEATURE_DIM };
+        ensure!(
+            model.linear_weights.len() == dim
+                && model.feature_mean.len() == dim
+                && model.feature_std.len() == dim
+                && model.feature_std.iter().all(|v| *v > 0.0),
+            "expected {dim} NKD features and positive scales"
+        );
+        if v7 {
+            let weights = model.objective_weights;
+            ensure!(
+                model.fitness_version == FITNESS_V7_VERSION
+                    && model.analysis_version == ANALYSIS_VERSION
+                    && model.train_split == "tuning"
+                    && model
+                        .feature_names
+                        .iter()
+                        .map(String::as_str)
+                        .eq(NKD_FEATURE_NAMES.into_iter().chain(V7_FEATURE_NAMES)),
+                "v7 requires a matching tuning-only student for {ANALYSIS_VERSION} with ordered features"
+            );
+            ensure!(
+                weights.iter().all(|w| w.is_finite() && *w >= 0.0)
+                    && (weights.iter().sum::<f64>() - 1.0).abs() <= 1e-9
+                    && (model.training_strategy != "additive_ridge"
+                        || (model.linear_weights[NKD_FEATURE_DIM..]
+                            .iter()
+                            .zip(&weights[1..])
+                            .all(|(learned, exact)| (learned - exact).abs() <= 1e-12)
+                            && model.feature_mean[NKD_FEATURE_DIM..]
+                                .iter()
+                                .all(|mean| mean.abs() <= 1e-12)
+                            && model.feature_std[NKD_FEATURE_DIM..]
+                                .iter()
+                                .all(|std| (*std - 1.0).abs() <= 1e-12))),
+                "v7 analytical weights must match exact continuity feature coefficients"
+            );
+        }
+        Ok(model)
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .filter(|m| m.linear_weights.len() == NKD_FEATURE_DIM)
             .unwrap_or_default()
     }
 
@@ -310,12 +411,12 @@ impl NkdStudentModel {
     }
 
     #[inline]
-    pub fn predict(&self, x: &[f64; NKD_FEATURE_DIM]) -> f64 {
+    pub fn predict(&self, x: &[f64]) -> f64 {
         let mut lin = self.linear_bias;
-        for i in 0..NKD_FEATURE_DIM.min(self.linear_weights.len()) {
+        for (i, &value) in x.iter().take(self.linear_weights.len()).enumerate() {
             let m = self.feature_mean.get(i).copied().unwrap_or(0.0);
             let s = self.feature_std.get(i).copied().unwrap_or(1.0).max(1e-6);
-            lin += self.linear_weights[i] * ((x[i] - m) / s);
+            lin += self.linear_weights[i] * ((value - m) / s);
         }
         if self.trees.is_empty() || self.blend_tree_weight <= 1e-6 {
             return lin;
@@ -332,11 +433,35 @@ impl NkdStudentModel {
 /// One row of the offline Teacher-Student NKD distillation dataset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NkdDatasetRow {
+    #[serde(default)]
+    pub analysis_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fitness_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective_weights: Option<[f64; 5]>,
     pub pair_id: String,
     pub stratum: String,
     pub split: String,
     pub canonical_key: String,
-    pub features: [f64; NKD_FEATURE_DIM],
+    pub features: Vec<f64>,
     pub teacher_j_uuz: f64,
     pub safety_passed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn students_cannot_be_swapped_between_render_objectives() {
+        let v6 = Path::new("models/uuz_nkd_student.json");
+        let v7 = Path::new(V7_MODEL_PATH);
+        assert!(NkdStudentModel::for_run(Some(v6), true).is_err());
+        assert!(NkdStudentModel::for_run(Some(v7), false).is_err());
+        let model = NkdStudentModel::for_run(None, true).unwrap();
+        let mut x = [0.0; V7_FEATURE_DIM];
+        let base = model.predict(&x);
+        x[NKD_FEATURE_DIM] = 1.0;
+        assert!(model.predict(&x) > base);
+    }
 }

@@ -468,6 +468,73 @@ mod tests {
     }
 
     #[test]
+    fn v7_budget_includes_planner_and_cache_separates_objectives() {
+        use crate::alice::continuity::continuity_features;
+        use crate::alice::fitness::{
+            ProxyWeightsV6, continuity_objective, evaluate_uuz_fitness_v6,
+        };
+        use crate::alice::{CompactFitnessMode, SimpleMethod};
+        use crate::marisa::MarisaFramework;
+        use crate::yukari::plan::score_plan_any_grid;
+
+        let pairs = build_pilot_corpus(OutputFormat::default()).unwrap();
+        let pair = &pairs[0];
+        let mut fw = MarisaFramework::default();
+        let planner = fw.plan_pair(pair, SimpleMethod::CurrentPlanner, 1, 42).best;
+        let mut fw = fw
+            .try_with_fitness(CompactFitnessMode::UuzV7, None)
+            .unwrap();
+        let one = fw.plan_pair(pair, SimpleMethod::UuzNkdHeo, 1, 42);
+        assert_eq!(one.unique_rendered, 1);
+        assert_eq!(one.best.canonical_key, planner.canonical_key);
+        assert_eq!(fw.render_cache.len(), 2);
+        let ctx = PairPlanningContext::build(&fw.config, &pair.analysis_a, &pair.analysis_b);
+        let ps = score_plan_any_grid(
+            &planner.plan,
+            ctx.outgoing,
+            ctx.incoming,
+            ctx.effective_end,
+            fw.config.crossfade_duration,
+        );
+        let mut score = evaluate_uuz_fitness_v6(
+            &planner.plan,
+            &ps,
+            &planner.metrics,
+            &planner.status,
+            &ProxyWeightsV6::default(),
+        );
+        assert!(score.safety_passed);
+        let features = continuity_features(&planner.plan, ctx.outgoing, ctx.incoming);
+        assert_eq!(
+            one.best.j_proxy_v2,
+            continuity_objective(&score, features, fw.nkd_student.objective_weights)
+        );
+        score.safety_passed = false;
+        score.j_proxy = 2.0;
+        assert_eq!(
+            continuity_objective(&score, [0.0; 4], fw.nkd_student.objective_weights),
+            2.0
+        );
+
+        for budget in [2, 8] {
+            let first = fw.plan_pair(pair, SimpleMethod::UuzNkdHeo, budget, 42);
+            let misses = fw.render_cache.misses;
+            let second = fw.plan_pair(pair, SimpleMethod::UuzNkdHeo, budget, 42);
+            assert_eq!(fw.render_cache.misses, misses);
+            assert_eq!(first.unique_rendered, budget);
+            assert_eq!(first.best.canonical_key, second.best.canonical_key);
+            assert!(first.best.j_proxy_v2 <= one.best.j_proxy_v2);
+        }
+        let revised_weights = [0.80, 0.06, 0.05, 0.06, 0.03];
+        fw.nkd_student.objective_weights = revised_weights;
+        fw.nkd_student.linear_weights[20..].copy_from_slice(&revised_weights[1..]);
+        let misses = fw.render_cache.misses;
+        let revised = fw.plan_pair(pair, SimpleMethod::CurrentPlanner, 1, 42);
+        assert_eq!(fw.render_cache.misses, misses + 1);
+        assert_ne!(revised.best.j_proxy_v2, planner.j_proxy_v2);
+    }
+
+    #[test]
     fn marisa_framework_and_patchouli_analysis_cache_roundtrip() {
         use crate::alice::SimpleMethod;
         use crate::marisa::MarisaFramework;
@@ -489,5 +556,103 @@ mod tests {
         assert_eq!(res.best.status, RenderStatus::Ok);
         let rendered = fw.render_plan(pair, &res.best.plan, ContextPolicy::default());
         assert_eq!(rendered.status, RenderStatus::Ok);
+    }
+
+    #[test]
+    fn compact_ga_operator_arms_share_budget_and_are_seed_deterministic() {
+        use crate::alice::compact::{run_simple_method, run_simple_method_with_progress};
+        use crate::alice::{CompactFitnessMode, SimpleMethod};
+        use crate::patchouli::cache::RenderCache;
+        use crate::patchouli::corpus::build_pilot_corpus;
+        use crate::reimu::renderer::OutputFormat;
+        use crate::yukari::genome::PairPlanningContext;
+
+        let pairs = build_pilot_corpus(OutputFormat::default()).expect("pilot corpus");
+        let pair = &pairs[0];
+        let fw = crate::marisa::MarisaFramework::default()
+            .try_with_fitness(CompactFitnessMode::UuzV7, None)
+            .expect("frozen v7 student");
+        let ctx = PairPlanningContext::build(&fw.config, &pair.analysis_a, &pair.analysis_b);
+        let (compact_space, build_ms) = crate::alice::build_compact_space(&ctx);
+        let weights_v2 = crate::alice::ProxyWeightsV2::default();
+        let weights_v3 = crate::alice::ProxyWeightsV3::default();
+        let weights_v4 = crate::alice::ProxyWeightsV4::default();
+        let weights_v5 = crate::alice::ProxyWeightsV5::default();
+        let weights_v6 = crate::alice::ProxyWeightsV6::default();
+        let policy = ContextPolicy {
+            keep_pcm: false,
+            render_isolated_decks: true,
+            ..ContextPolicy::default()
+        };
+
+        let mut outcomes = Vec::new();
+        for method in [
+            SimpleMethod::CompactGa,
+            SimpleMethod::CompactGaStructured,
+            SimpleMethod::CompactGaStructured,
+        ] {
+            let mut cache = RenderCache::default();
+            let result = run_simple_method(
+                method,
+                pair,
+                &ctx,
+                &compact_space,
+                build_ms,
+                8,
+                2026_1216,
+                CompactFitnessMode::UuzV7,
+                &weights_v2,
+                &weights_v3,
+                &weights_v4,
+                &weights_v5,
+                &weights_v6,
+                &fw.nkd_student,
+                policy,
+                &mut cache,
+            );
+            let stats = result.compact_ga_stats.as_ref().expect("GA telemetry");
+            assert!(result.unique_rendered <= 8);
+            assert_eq!(stats.actual_renderer_calls, result.unique_rendered);
+            assert_eq!(result.method, method);
+            assert_eq!(result.compact_space_n, compact_space.len());
+            if method == SimpleMethod::CompactGaStructured {
+                assert!(stats.typed_genomes_valid > 0);
+                assert!(stats.offspring_evaluated > 0);
+            }
+            outcomes.push((method, result.best.canonical_key, stats.offspring_proposals));
+        }
+
+        assert_eq!(outcomes[1], outcomes[2]);
+        assert_eq!(fw.nkd_student.train_split, "tuning");
+
+        let small_space = compact_space
+            .iter()
+            .take(3)
+            .map(|(key, candidate)| (key.clone(), candidate.clone()))
+            .collect();
+        let mut progress_events = Vec::new();
+        let mut progress = |completed, total| progress_events.push((completed, total));
+        let mut cache = RenderCache::default();
+        let reference = run_simple_method_with_progress(
+            SimpleMethod::CompactRandom,
+            pair,
+            &ctx,
+            &small_space,
+            build_ms,
+            3,
+            0,
+            CompactFitnessMode::UuzV7,
+            &weights_v2,
+            &weights_v3,
+            &weights_v4,
+            &weights_v5,
+            &weights_v6,
+            &fw.nkd_student,
+            policy,
+            &mut cache,
+            &mut progress,
+        );
+        assert_eq!(reference.unique_rendered, 3);
+        assert_eq!(progress_events, vec![(1, 3), (2, 3), (3, 3)]);
     }
 }

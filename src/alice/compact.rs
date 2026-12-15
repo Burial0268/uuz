@@ -11,20 +11,25 @@
 //! - `TwoStageTopK` evaluates the ENTIRE compact space in ~2 ms via pure `PairScore`,
 //!   then spends the render budget `B` ONLY on the Top-B highest-potential candidates!
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::continuity::continuity_features;
 use super::fitness::{
     FITNESS_V2_VERSION, FITNESS_V3_VERSION, FITNESS_V4_VERSION, FITNESS_V5_VERSION,
-    FITNESS_V6_VERSION, ProxyWeightsV2, ProxyWeightsV3, ProxyWeightsV4, ProxyWeightsV5,
-    ProxyWeightsV6, evaluate_dsp_fitness_v3, evaluate_dsp_fitness_v4, evaluate_dsp_fitness_v5,
-    evaluate_proxy_fitness_v2, evaluate_uuz_fitness_v6,
+    FITNESS_V6_VERSION, FITNESS_V7_VERSION, ProxyWeightsV2, ProxyWeightsV3, ProxyWeightsV4,
+    ProxyWeightsV5, ProxyWeightsV6, continuity_objective, evaluate_dsp_fitness_v3,
+    evaluate_dsp_fitness_v4, evaluate_dsp_fitness_v5, evaluate_proxy_fitness_v2,
+    evaluate_uuz_fitness_v6,
 };
-use super::nkd::{NkdStudentModel, extract_virtual_features};
-use super::search::{DeterministicRng, GaParams};
+use super::nkd::{NkdStudentModel, extract_v7_features, extract_virtual_features};
+use super::search::{
+    DeterministicRng, GaParams, group_by_recipe, grouped_crossover, mutate_genome,
+};
 use crate::patchouli::cache::{CachedRenderEntry, RenderCache, RenderCacheKey};
 use crate::reimu::mixer::FadeStyle;
 use crate::reimu::renderer::{
@@ -56,6 +61,7 @@ pub enum SimpleMethod {
     CompactRandom,
     CompactHillClimb,
     CompactGa,
+    CompactGaStructured,
     SurrogateHybridEa,
     UuzNkdHeo,
 }
@@ -67,6 +73,7 @@ pub enum CompactFitnessMode {
     DspV4,
     DspV5,
     UuzV6,
+    UuzV7,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +98,27 @@ pub struct CompactRunResult {
     pub planning_ms: f64,
     pub total_wall_ms: f64,
     pub best: CompactEval,
+    #[serde(default)]
+    pub compact_ga_stats: Option<CompactGaProposalStats>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompactGaProposalStats {
+    pub offspring_proposals: usize,
+    pub offspring_evaluated: usize,
+    pub rendered_safety_passes: usize,
+    pub rendered_safety_failures: usize,
+    pub typed_genomes_valid: usize,
+    pub typed_genomes_rejected: usize,
+    pub duplicate_genome_proposals: usize,
+    pub projected_to_compact_space: usize,
+    pub search_non_render_wall_ms: f64,
+    pub initialization_non_render_wall_ms: f64,
+    pub operator_wall_ms: f64,
+    pub renderer_wall_ms: f64,
+    pub actual_renderer_calls: usize,
+    pub cache_hits: usize,
+    pub compute_cap_hit: bool,
 }
 
 fn cmp_compact(a: &CompactEval, b: &CompactEval) -> Ordering {
@@ -99,7 +127,53 @@ fn cmp_compact(a: &CompactEval, b: &CompactEval) -> Ordering {
         .then_with(|| a.canonical_key.cmp(&b.canonical_key))
 }
 
-/// Build the simplified musically-anchored candidate space (~50–400 unique phenotypes instead of 30,000+).
+const V7_SYNC_SELECTION_MARGIN: f64 = 0.025;
+const V7_SYNC_MAX_INCOMING_START: f64 = 10.0;
+
+fn v7_sync_candidate_is_eligible(
+    best_score: f64,
+    candidate_score: f64,
+    safety_passed: bool,
+    beat_synced: bool,
+    incoming_start: f64,
+) -> bool {
+    safety_passed
+        && beat_synced
+        && incoming_start.is_finite()
+        && incoming_start <= V7_SYNC_MAX_INCOMING_START
+        && best_score.is_finite()
+        && candidate_score.is_finite()
+        && candidate_score <= best_score + V7_SYNC_SELECTION_MARGIN
+}
+
+fn select_v7_archive_index(archive: &[CompactEval]) -> usize {
+    let best_index = archive
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| cmp_compact(a, b))
+        .map_or(0, |(index, _)| index);
+    let Some(best) = archive.get(best_index) else {
+        return best_index;
+    };
+
+    archive
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            v7_sync_candidate_is_eligible(
+                best.j_proxy_v2,
+                candidate.j_proxy_v2,
+                candidate.status == RenderStatus::Ok && candidate.metrics.safety_passed,
+                candidate.plan.beat_synced,
+                candidate.plan.incoming_start,
+            )
+        })
+        .min_by(|(_, a), (_, b)| cmp_compact(a, b))
+        .map_or(best_index, |(index, _)| index)
+}
+
+/// Build the musically anchored candidate space from pair-specific cue combinations.
+/// Its size scales with the selected outgoing and incoming cue counts.
 pub fn build_compact_space(
     ctx: &PairPlanningContext<'_>,
 ) -> (BTreeMap<CanonicalKey, DecodedCandidate>, f64) {
@@ -310,22 +384,32 @@ fn eval_plan_cached(
     weights_v4: &ProxyWeightsV4,
     weights_v5: &ProxyWeightsV5,
     weights_v6: &ProxyWeightsV6,
+    objective_weights: [f64; 5],
     cache: &mut RenderCache,
+    render_ms: &Cell<f64>,
 ) -> CompactEval {
     let key = canonicalize_plan(plan);
     let fit_ver = match mode {
-        CompactFitnessMode::ProxyV2 => FITNESS_V2_VERSION,
-        CompactFitnessMode::DspV3 => FITNESS_V3_VERSION,
-        CompactFitnessMode::DspV4 => FITNESS_V4_VERSION,
-        CompactFitnessMode::DspV5 => FITNESS_V5_VERSION,
-        CompactFitnessMode::UuzV6 => FITNESS_V6_VERSION,
+        CompactFitnessMode::ProxyV2 => FITNESS_V2_VERSION.to_string(),
+        CompactFitnessMode::DspV3 => FITNESS_V3_VERSION.to_string(),
+        CompactFitnessMode::DspV4 => FITNESS_V4_VERSION.to_string(),
+        CompactFitnessMode::DspV5 => FITNESS_V5_VERSION.to_string(),
+        CompactFitnessMode::UuzV6 => FITNESS_V6_VERSION.to_string(),
+        CompactFitnessMode::UuzV7 => format!(
+            "{FITNESS_V7_VERSION}:{:016x}:{:016x}:{:016x}:{:016x}:{:016x}",
+            objective_weights[0].to_bits(),
+            objective_weights[1].to_bits(),
+            objective_weights[2].to_bits(),
+            objective_weights[3].to_bits(),
+            objective_weights[4].to_bits()
+        ),
     };
     let cache_key = RenderCacheKey {
         source_a_hash: sources.source_a_hash.clone(),
         source_b_hash: sources.source_b_hash.clone(),
         analysis_version: ANALYSIS_VERSION.to_string(),
         canonical_key: key.clone(),
-        fitness_version: fit_ver.to_string(),
+        fitness_version: fit_ver,
         renderer_version: RENDERER_VERSION.to_string(),
         format: sources.format,
     };
@@ -340,7 +424,9 @@ fn eval_plan_cached(
             genome,
         };
     }
+    let render_started = Instant::now();
     let rendered = render_candidate(sources, plan, sources.format, policy);
+    render_ms.set(render_ms.get() + render_started.elapsed().as_secs_f64() * 1000.0);
     let breakdown = match mode {
         CompactFitnessMode::ProxyV2 => evaluate_proxy_fitness_v2(
             &rendered.plan_snapshot,
@@ -370,7 +456,7 @@ fn eval_plan_cached(
             &rendered.status,
             weights_v5,
         ),
-        CompactFitnessMode::UuzV6 => evaluate_uuz_fitness_v6(
+        CompactFitnessMode::UuzV6 | CompactFitnessMode::UuzV7 => evaluate_uuz_fitness_v6(
             &rendered.plan_snapshot,
             pair_score,
             &rendered.metrics,
@@ -378,11 +464,24 @@ fn eval_plan_cached(
             weights_v6,
         ),
     };
+    let objective = if mode == CompactFitnessMode::UuzV7 {
+        continuity_objective(
+            &breakdown,
+            continuity_features(
+                &rendered.plan_snapshot,
+                &sources.analysis_a,
+                &sources.analysis_b,
+            ),
+            objective_weights,
+        )
+    } else {
+        breakdown.j_proxy
+    };
     cache.insert_if_ok(
         cache_key,
         CachedRenderEntry {
             metrics: rendered.metrics.clone(),
-            j_proxy: breakdown.j_proxy,
+            j_proxy: objective,
             status: rendered.status.clone(),
         },
     );
@@ -390,7 +489,7 @@ fn eval_plan_cached(
         canonical_key: key,
         plan: rendered.plan_snapshot,
         pair_score_total: pair_score.total,
-        j_proxy_v2: breakdown.j_proxy,
+        j_proxy_v2: objective,
         status: rendered.status,
         metrics: rendered.metrics,
         genome,
@@ -472,7 +571,10 @@ fn cheap_surrogate_score(
     mode: CompactFitnessMode,
 ) -> f64 {
     let base = match mode {
-        CompactFitnessMode::DspV4 | CompactFitnessMode::DspV5 | CompactFitnessMode::UuzV6 => {
+        CompactFitnessMode::DspV4
+        | CompactFitnessMode::DspV5
+        | CompactFitnessMode::UuzV6
+        | CompactFitnessMode::UuzV7 => {
             let extreme_dur = ((cand.plan.duration - 20.0).max(0.0) / 10.0).clamp(0.0, 1.0);
             let sync_bonus = if cand.plan.beat_synced { -0.04 } else { 0.0 };
             (cand.pair_score.total * 0.90 + extreme_dur * 0.10 + sync_bonus).max(0.0)
@@ -501,6 +603,124 @@ fn cheap_surrogate_score(
     base + 0.08 * min_dist
 }
 
+fn genome_distance(a: TransitionGenome, b: TransitionGenome) -> u16 {
+    let shared_cue_distance =
+        u16::from(a.exit_cue() != b.exit_cue()) + u16::from(a.entry_cue() != b.entry_cue());
+    if a.recipe() != b.recipe() {
+        return 100 + shared_cue_distance;
+    }
+
+    shared_cue_distance
+        + match (a, b) {
+            (
+                TransitionGenome::BeatMix {
+                    bars: bars_a,
+                    handoff: handoff_a,
+                    tempo: tempo_a,
+                    ..
+                },
+                TransitionGenome::BeatMix {
+                    bars: bars_b,
+                    handoff: handoff_b,
+                    tempo: tempo_b,
+                    ..
+                },
+            ) => {
+                u16::from((bars_a, handoff_a) != (bars_b, handoff_b))
+                    + u16::from(tempo_a != tempo_b)
+            }
+            (
+                TransitionGenome::Blend {
+                    duration: duration_a,
+                    bass_swap: swap_a,
+                    ..
+                },
+                TransitionGenome::Blend {
+                    duration: duration_b,
+                    bass_swap: swap_b,
+                    ..
+                },
+            ) => u16::from(duration_a != duration_b) + u16::from(swap_a != swap_b),
+            (
+                TransitionGenome::Handoff {
+                    duration: duration_a,
+                    handoff: handoff_a,
+                    ..
+                },
+                TransitionGenome::Handoff {
+                    duration: duration_b,
+                    handoff: handoff_b,
+                    ..
+                },
+            ) => u16::from(duration_a != duration_b) + u16::from(handoff_a != handoff_b),
+            (
+                TransitionGenome::RingOut { tail: tail_a, .. },
+                TransitionGenome::RingOut { tail: tail_b, .. },
+            ) => u16::from(tail_a != tail_b),
+            _ => u16::MAX,
+        }
+}
+
+fn genome_for_parent(
+    parent: &CompactEval,
+    compact_space: &BTreeMap<CanonicalKey, DecodedCandidate>,
+) -> Option<TransitionGenome> {
+    parent.genome.or_else(|| {
+        compact_space
+            .get(&parent.canonical_key)
+            .map(|candidate| candidate.genome)
+            .or_else(|| {
+                compact_space
+                    .values()
+                    .min_by(|a, b| {
+                        let distance = |candidate: &DecodedCandidate| {
+                            (candidate.plan.start_time - parent.plan.start_time).abs()
+                                + 0.8 * (candidate.plan.duration - parent.plan.duration).abs()
+                                + if candidate.plan.beat_synced == parent.plan.beat_synced {
+                                    0.0
+                                } else {
+                                    2.5
+                                }
+                        };
+                        distance(a)
+                            .total_cmp(&distance(b))
+                            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
+                    })
+                    .map(|candidate| candidate.genome)
+            })
+    })
+}
+
+fn project_genome_to_unseen<'a>(
+    genome: TransitionGenome,
+    compact_space: &'a BTreeMap<CanonicalKey, DecodedCandidate>,
+    seen: &HashSet<CanonicalKey>,
+) -> Option<&'a DecodedCandidate> {
+    compact_space
+        .values()
+        .filter(|candidate| !seen.contains(&candidate.canonical_key))
+        .min_by(|a, b| {
+            genome_distance(genome, a.genome)
+                .cmp(&genome_distance(genome, b.genome))
+                .then_with(|| a.canonical_key.cmp(&b.canonical_key))
+        })
+}
+
+fn compute_cap_reached(
+    started: Instant,
+    render_ms: &Cell<f64>,
+    render_ms_at_start: f64,
+    operator_preparation_wall_ms: f64,
+    compute_cap_ms: Option<f64>,
+) -> bool {
+    compute_cap_ms.is_some_and(|cap| {
+        operator_preparation_wall_ms
+            + (started.elapsed().as_secs_f64() * 1000.0 - (render_ms.get() - render_ms_at_start))
+                .max(0.0)
+            >= cap
+    })
+}
+
 /// Run one simplified method on a pair under tight budget `budget_b` (e.g. `B = 4, 8, 16`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_simple_method(
@@ -521,8 +741,135 @@ pub fn run_simple_method(
     policy: ContextPolicy,
     cache: &mut RenderCache,
 ) -> CompactRunResult {
+    run_simple_method_with_compute_cap(
+        method,
+        sources,
+        ctx,
+        compact_space,
+        compact_build_ms,
+        budget_b,
+        seed,
+        mode,
+        weights_v2,
+        weights_v3,
+        weights_v4,
+        weights_v5,
+        weights_v6,
+        nkd_student,
+        policy,
+        cache,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_simple_method_with_compute_cap(
+    method: SimpleMethod,
+    sources: &PreparedPairSources,
+    ctx: &PairPlanningContext<'_>,
+    compact_space: &BTreeMap<CanonicalKey, DecodedCandidate>,
+    compact_build_ms: f64,
+    budget_b: usize,
+    seed: u64,
+    mode: CompactFitnessMode,
+    weights_v2: &ProxyWeightsV2,
+    weights_v3: &ProxyWeightsV3,
+    weights_v4: &ProxyWeightsV4,
+    weights_v5: &ProxyWeightsV5,
+    weights_v6: &ProxyWeightsV6,
+    nkd_student: &NkdStudentModel,
+    policy: ContextPolicy,
+    cache: &mut RenderCache,
+    compute_cap_ms: Option<f64>,
+) -> CompactRunResult {
+    run_simple_method_impl(
+        method,
+        sources,
+        ctx,
+        compact_space,
+        compact_build_ms,
+        budget_b,
+        seed,
+        mode,
+        weights_v2,
+        weights_v3,
+        weights_v4,
+        weights_v5,
+        weights_v6,
+        nkd_student,
+        policy,
+        cache,
+        compute_cap_ms,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_simple_method_with_progress(
+    method: SimpleMethod,
+    sources: &PreparedPairSources,
+    ctx: &PairPlanningContext<'_>,
+    compact_space: &BTreeMap<CanonicalKey, DecodedCandidate>,
+    compact_build_ms: f64,
+    budget_b: usize,
+    seed: u64,
+    mode: CompactFitnessMode,
+    weights_v2: &ProxyWeightsV2,
+    weights_v3: &ProxyWeightsV3,
+    weights_v4: &ProxyWeightsV4,
+    weights_v5: &ProxyWeightsV5,
+    weights_v6: &ProxyWeightsV6,
+    nkd_student: &NkdStudentModel,
+    policy: ContextPolicy,
+    cache: &mut RenderCache,
+    progress: &mut dyn FnMut(usize, usize),
+) -> CompactRunResult {
+    run_simple_method_impl(
+        method,
+        sources,
+        ctx,
+        compact_space,
+        compact_build_ms,
+        budget_b,
+        seed,
+        mode,
+        weights_v2,
+        weights_v3,
+        weights_v4,
+        weights_v5,
+        weights_v6,
+        nkd_student,
+        policy,
+        cache,
+        None,
+        Some(progress),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_simple_method_impl(
+    method: SimpleMethod,
+    sources: &PreparedPairSources,
+    ctx: &PairPlanningContext<'_>,
+    compact_space: &BTreeMap<CanonicalKey, DecodedCandidate>,
+    compact_build_ms: f64,
+    budget_b: usize,
+    seed: u64,
+    mode: CompactFitnessMode,
+    weights_v2: &ProxyWeightsV2,
+    weights_v3: &ProxyWeightsV3,
+    weights_v4: &ProxyWeightsV4,
+    weights_v5: &ProxyWeightsV5,
+    weights_v6: &ProxyWeightsV6,
+    nkd_student: &NkdStudentModel,
+    policy: ContextPolicy,
+    cache: &mut RenderCache,
+    compute_cap_ms: Option<f64>,
+    mut progress: Option<&mut dyn FnMut(usize, usize)>,
+) -> CompactRunResult {
     let t_start = Instant::now();
     let n = compact_space.len();
+    let render_ms = Cell::new(0.0);
 
     let score_any = |plan: &CrossfadePlan| {
         score_plan_any_grid(
@@ -538,8 +885,20 @@ pub fn run_simple_method(
                     ps: &PairScore,
                     cache: &mut RenderCache| {
         eval_plan_cached(
-            plan, genome, ps, sources, policy, mode, weights_v2, weights_v3, weights_v4,
-            weights_v5, weights_v6, cache,
+            plan,
+            genome,
+            ps,
+            sources,
+            policy,
+            mode,
+            weights_v2,
+            weights_v3,
+            weights_v4,
+            weights_v5,
+            weights_v6,
+            nkd_student.objective_weights,
+            cache,
+            &render_ms,
         )
     };
 
@@ -560,6 +919,7 @@ pub fn run_simple_method(
                 planning_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best,
+                compact_ga_stats: None,
             }
         }
         SimpleMethod::CurrentPlanner => {
@@ -578,6 +938,7 @@ pub fn run_simple_method(
                 planning_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best,
+                compact_ga_stats: None,
             }
         }
         SimpleMethod::FoliaSimple => {
@@ -596,6 +957,7 @@ pub fn run_simple_method(
                 planning_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best,
+                compact_ga_stats: None,
             }
         }
         SimpleMethod::FoliaHybrid => {
@@ -615,6 +977,7 @@ pub fn run_simple_method(
                 planning_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best,
+                compact_ga_stats: None,
             }
         }
         SimpleMethod::MeloXGrid => {
@@ -633,6 +996,7 @@ pub fn run_simple_method(
                 planning_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best,
+                compact_ga_stats: None,
             }
         }
         SimpleMethod::TwoStageTopK => {
@@ -686,6 +1050,7 @@ pub fn run_simple_method(
                 planning_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best,
+                compact_ga_stats: None,
             }
         }
         SimpleMethod::CompactRandom => {
@@ -693,13 +1058,17 @@ pub fn run_simple_method(
             let mut pool: Vec<&DecodedCandidate> = compact_space.values().collect();
             rng.shuffle(&mut pool);
             let mut evals: Vec<CompactEval> = Vec::with_capacity(budget_b);
-            for cand in pool.into_iter().take(budget_b) {
+            let total = pool.len().min(budget_b);
+            for (index, cand) in pool.into_iter().take(budget_b).enumerate() {
                 evals.push(eval_one(
                     &cand.plan,
                     Some(cand.genome),
                     &cand.pair_score,
                     cache,
                 ));
+                if let Some(report_progress) = progress.as_deref_mut() {
+                    report_progress(index + 1, total);
+                }
             }
             if evals.is_empty() {
                 let p = plan_for_pair(ctx.config, ctx.outgoing, ctx.incoming);
@@ -718,6 +1087,7 @@ pub fn run_simple_method(
                 planning_ms: compact_build_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best: evals.into_iter().next().unwrap(),
+                compact_ga_stats: None,
             }
         }
         SimpleMethod::CompactHillClimb => {
@@ -771,9 +1141,11 @@ pub fn run_simple_method(
                 planning_ms: compact_build_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best: evals.into_iter().next().unwrap(),
+                compact_ga_stats: None,
             }
         }
-        SimpleMethod::CompactGa => {
+        SimpleMethod::CompactGa | SimpleMethod::CompactGaStructured => {
+            let structured_operator = method == SimpleMethod::CompactGaStructured;
             let ga_params = GaParams {
                 population: (budget_b / 2).clamp(3, 8),
                 tournament_k: 3,
@@ -786,6 +1158,13 @@ pub fn run_simple_method(
             let mut rng = DeterministicRng::new(seed);
             let mut seen = HashSet::new();
             let mut pop: Vec<CompactEval> = Vec::with_capacity(ga_params.population);
+            let mut proposal_stats = CompactGaProposalStats::default();
+            let renderer_calls_before = cache.misses;
+            let cache_hits_before = cache.hits;
+            let operator_preparation_started = Instant::now();
+            let feasible_by_recipe = structured_operator.then(|| group_by_recipe(compact_space));
+            let operator_preparation_wall_ms =
+                operator_preparation_started.elapsed().as_secs_f64() * 1000.0;
 
             let (folia_plan, _) = plan_folia_simple(ctx.config, ctx.outgoing, ctx.incoming);
             let curr_plan = plan_for_pair(ctx.config, ctx.outgoing, ctx.incoming);
@@ -816,6 +1195,8 @@ pub fn run_simple_method(
             }
             pop.sort_by(cmp_compact);
             let mut all_evals = pop.clone();
+            let operator_started = Instant::now();
+            let render_ms_at_operator_start = render_ms.get();
 
             let mut stagnant = 0usize;
             let mut best_j = pop[0].j_proxy_v2;
@@ -830,7 +1211,17 @@ pub fn run_simple_method(
                     && seen.len() < budget_b
                     && attempts < 40
                 {
+                    if compute_cap_reached(
+                        operator_started,
+                        &render_ms,
+                        render_ms_at_operator_start,
+                        operator_preparation_wall_ms,
+                        compute_cap_ms,
+                    ) {
+                        break;
+                    }
                     attempts += 1;
+                    proposal_stats.offspring_proposals += 1;
                     let pick_parent = |rng: &mut DeterministicRng| -> &CompactEval {
                         let mut b = &pop[rng.gen_range(pop.len())];
                         for _ in 1..ga_params.tournament_k.min(pop.len()) {
@@ -843,40 +1234,110 @@ pub fn run_simple_method(
                     };
                     let p1 = pick_parent(&mut rng);
                     let p2 = pick_parent(&mut rng);
-                    let target_start = if rng.next_f64() < ga_params.crossover_prob {
-                        0.5 * (p1.plan.start_time + p2.plan.start_time)
-                    } else {
-                        p1.plan.start_time
-                    } + (rng.next_f64() - 0.5) * 4.0;
-                    let target_dur = if rng.next_f64() < ga_params.crossover_prob {
-                        0.5 * (p1.plan.duration + p2.plan.duration)
-                    } else {
-                        p1.plan.duration
-                    } + (rng.next_f64() - 0.5) * 3.0;
-                    let prefer_sync = p1.plan.beat_synced || p2.plan.beat_synced;
-
-                    let child = compact_space
-                        .values()
-                        .filter(|c| !seen.contains(&c.canonical_key))
-                        .min_by(|a, b| {
-                            let dist = |c: &DecodedCandidate| {
-                                (c.plan.start_time - target_start).abs()
-                                    + (c.plan.duration - target_dur).abs() * 0.8
-                                    + if c.plan.beat_synced == prefer_sync {
-                                        0.0
-                                    } else {
-                                        2.5
+                    let proposal = if structured_operator {
+                        match (
+                            genome_for_parent(p1, compact_space),
+                            genome_for_parent(p2, compact_space),
+                            feasible_by_recipe.as_ref(),
+                        ) {
+                            (Some(g1), Some(g2), Some(by_recipe)) => {
+                                let crossed = if rng.next_f64() < ga_params.crossover_prob {
+                                    grouped_crossover(g1, g2, &mut rng)
+                                } else {
+                                    g1
+                                };
+                                let child_genome = mutate_genome(
+                                    crossed,
+                                    ctx,
+                                    by_recipe,
+                                    ga_params.mutation_prob,
+                                    &mut rng,
+                                );
+                                match decode_and_validate(child_genome, ctx) {
+                                    Ok(decoded) => {
+                                        proposal_stats.typed_genomes_valid += 1;
+                                        if seen.contains(&decoded.canonical_key) {
+                                            proposal_stats.duplicate_genome_proposals += 1;
+                                        }
+                                        let exact = compact_space
+                                            .get(&decoded.canonical_key)
+                                            .filter(|c| !seen.contains(&c.canonical_key));
+                                        let selected = exact.or_else(|| {
+                                            project_genome_to_unseen(
+                                                child_genome,
+                                                compact_space,
+                                                &seen,
+                                            )
+                                        });
+                                        if selected.is_some_and(|c| {
+                                            c.canonical_key != decoded.canonical_key
+                                        }) {
+                                            proposal_stats.projected_to_compact_space += 1;
+                                        }
+                                        selected
                                     }
-                                    + c.pair_score.total * 4.0
-                            };
-                            dist(a).total_cmp(&dist(b))
-                        });
+                                    Err(_) => {
+                                        proposal_stats.typed_genomes_rejected += 1;
+                                        None
+                                    }
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        let target_start = if rng.next_f64() < ga_params.crossover_prob {
+                            0.5 * (p1.plan.start_time + p2.plan.start_time)
+                        } else {
+                            p1.plan.start_time
+                        } + (rng.next_f64() - 0.5) * 4.0;
+                        let target_dur = if rng.next_f64() < ga_params.crossover_prob {
+                            0.5 * (p1.plan.duration + p2.plan.duration)
+                        } else {
+                            p1.plan.duration
+                        } + (rng.next_f64() - 0.5) * 3.0;
+                        let prefer_sync = p1.plan.beat_synced || p2.plan.beat_synced;
+
+                        compact_space
+                            .values()
+                            .filter(|c| !seen.contains(&c.canonical_key))
+                            .min_by(|a, b| {
+                                let dist = |c: &DecodedCandidate| {
+                                    (c.plan.start_time - target_start).abs()
+                                        + (c.plan.duration - target_dur).abs() * 0.8
+                                        + if c.plan.beat_synced == prefer_sync {
+                                            0.0
+                                        } else {
+                                            2.5
+                                        }
+                                        + c.pair_score.total * 4.0
+                                };
+                                dist(a).total_cmp(&dist(b))
+                            })
+                    };
+                    if compute_cap_reached(
+                        operator_started,
+                        &render_ms,
+                        render_ms_at_operator_start,
+                        operator_preparation_wall_ms,
+                        compute_cap_ms,
+                    ) {
+                        break;
+                    }
+                    let child = proposal;
                     let Some(cand) = child else {
+                        if structured_operator
+                            && compact_space
+                                .values()
+                                .any(|candidate| !seen.contains(&candidate.canonical_key))
+                        {
+                            continue;
+                        }
                         break;
                     };
                     seen.insert(cand.canonical_key.clone());
                     let ev = eval_one(&cand.plan, Some(cand.genome), &cand.pair_score, cache);
                     new_in_gen += 1;
+                    proposal_stats.offspring_evaluated += 1;
                     all_evals.push(ev.clone());
                     next_pop.push(ev);
                 }
@@ -894,6 +1355,12 @@ pub fn run_simple_method(
             }
 
             all_evals.sort_by(cmp_compact);
+            proposal_stats.rendered_safety_passes = all_evals
+                .iter()
+                .filter(|evaluation| evaluation.metrics.safety_passed)
+                .count();
+            proposal_stats.rendered_safety_failures =
+                all_evals.len() - proposal_stats.rendered_safety_passes;
             CompactRunResult {
                 pair_id: sources.pair_id.clone(),
                 stratum: sources.stratum.clone(),
@@ -904,13 +1371,40 @@ pub fn run_simple_method(
                 planning_ms: compact_build_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best: all_evals.into_iter().next().unwrap(),
+                compact_ga_stats: Some(CompactGaProposalStats {
+                    search_non_render_wall_ms: (t_start.elapsed().as_secs_f64() * 1000.0
+                        - render_ms.get())
+                    .max(0.0),
+                    initialization_non_render_wall_ms: (operator_started
+                        .duration_since(t_start)
+                        .as_secs_f64()
+                        * 1000.0
+                        - render_ms_at_operator_start
+                        - operator_preparation_wall_ms)
+                        .max(0.0),
+                    operator_wall_ms: operator_preparation_wall_ms
+                        + (operator_started.elapsed().as_secs_f64() * 1000.0
+                            - (render_ms.get() - render_ms_at_operator_start))
+                            .max(0.0),
+                    renderer_wall_ms: render_ms.get(),
+                    actual_renderer_calls: cache.misses - renderer_calls_before,
+                    cache_hits: cache.hits - cache_hits_before,
+                    compute_cap_hit: compute_cap_reached(
+                        operator_started,
+                        &render_ms,
+                        render_ms_at_operator_start,
+                        operator_preparation_wall_ms,
+                        compute_cap_ms,
+                    ),
+                    ..proposal_stats
+                }),
             }
         }
         SimpleMethod::SurrogateHybridEa => {
             // Surrogate-Assisted Memetic Hybrid Evolutionary Algorithm (Paper Core Method):
             // Phase 1: Rule-Prior Warm Start (`FoliaHybrid`, `FoliaSimple`, `CurrentPlanner`) +
             //          diverse surrogate-screened structural seeds across recipes.
-            // Phase 2: Multi-Fidelity Surrogate Evolution: generate M=24 virtual offspring per gen
+            // Phase 2: Multi-Fidelity Surrogate Evolution: generate M=16 virtual offspring per gen
             //          via tournament selection + crossover/mutation, screen with cheap Level-1
             //          surrogate (~1 us), and render ONLY the Top-2 offspring via real DSP mixer!
             // Phase 3: Memetic Local Refinement: reserve last 2 renders for 1-step structural
@@ -1133,6 +1627,7 @@ pub fn run_simple_method(
                 planning_ms: compact_build_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
                 best: archive.into_iter().next().unwrap(),
+                compact_ga_stats: None,
             }
         }
         SimpleMethod::UuzNkdHeo => {
@@ -1140,22 +1635,32 @@ pub fn run_simple_method(
             // Stage 1 (Feature-Domain, 0 PCM renders): Score the entire compact musical space
             //   via the non-neural distilled Student (`NkdStudentModel`, ~2 us/candidate).
             // Stage 2 (Signal-Domain Top-K + Online Residual Correction):
-            //   - Warm-start with 1 conservative prior (`FoliaHybrid`),
+            //   - Budgeted anchors: CurrentPlanner (v7 only), then FoliaHybrid,
             //   - Render diverse high-potential Student-selected candidates across recipes/cues,
-            //   - Fuse offline NKD Student (60%) + online KNN render archive (40%) for remaining
+            //   - Fuse offline NKD Student (55%) + online KNN render archive (45%) for remaining
             //     renders + 1-2 memetic local refinements around the verified best render.
             let tp = Instant::now();
             let mut scored: Vec<(&DecodedCandidate, f64)> = compact_space
                 .values()
                 .map(|c| {
-                    let feats = extract_virtual_features(
-                        &c.plan,
-                        &c.pair_score,
-                        ctx.outgoing,
-                        ctx.incoming,
-                        ctx.effective_end,
-                    );
-                    (c, nkd_student.predict(&feats))
+                    let score = if mode == CompactFitnessMode::UuzV7 {
+                        nkd_student.predict(&extract_v7_features(
+                            &c.plan,
+                            &c.pair_score,
+                            ctx.outgoing,
+                            ctx.incoming,
+                            ctx.effective_end,
+                        ))
+                    } else {
+                        nkd_student.predict(&extract_virtual_features(
+                            &c.plan,
+                            &c.pair_score,
+                            ctx.outgoing,
+                            ctx.incoming,
+                            ctx.effective_end,
+                        ))
+                    };
+                    (c, score)
                 })
                 .collect();
             scored.sort_by(|a, b| {
@@ -1168,7 +1673,13 @@ pub fn run_simple_method(
             let mut seen = HashSet::new();
             let mut archive: Vec<CompactEval> = Vec::with_capacity(budget_b);
 
-            // 1. Conservative deterministic prior (`FoliaHybrid`) as quality guard anchor.
+            // In v7 the current planner competes under the same objective and budget.
+            // It can win even if its exact plan falls outside the compact space.
+            if mode == CompactFitnessMode::UuzV7 {
+                let prior = plan_for_pair(ctx.config, ctx.outgoing, ctx.incoming);
+                seen.insert(canonicalize_plan(&prior));
+                archive.push(eval_one(&prior, None, &score_any(&prior), cache));
+            }
             let (fh_plan, _) = plan_folia_splayer_hybrid(ctx.config, ctx.outgoing, ctx.incoming);
             let fk = canonicalize_plan(&fh_plan);
             if seen.len() < budget_b && seen.insert(fk) {
@@ -1179,7 +1690,8 @@ pub fn run_simple_method(
             // 2. Diverse Feature-Domain Student Top-K selection for first half of budget.
             let memetic_reserve = if budget_b >= 8 { 2 } else { 1 };
             let phase1_target = ((budget_b.saturating_sub(memetic_reserve)) * 2 / 3)
-                .clamp(2, budget_b.saturating_sub(memetic_reserve).max(1));
+                .max(2)
+                .min(budget_b);
             for &(cand, _) in &scored {
                 if seen.len() >= phase1_target || seen.len() >= budget_b {
                     break;
@@ -1276,6 +1788,11 @@ pub fn run_simple_method(
             }
 
             archive.sort_by(cmp_compact);
+            let selected_index = if mode == CompactFitnessMode::UuzV7 {
+                select_v7_archive_index(&archive)
+            } else {
+                0
+            };
             CompactRunResult {
                 pair_id: sources.pair_id.clone(),
                 stratum: sources.stratum.clone(),
@@ -1285,8 +1802,82 @@ pub fn run_simple_method(
                 unique_rendered: seen.len(),
                 planning_ms,
                 total_wall_ms: t_start.elapsed().as_secs_f64() * 1000.0,
-                best: archive.into_iter().next().unwrap(),
+                best: archive.swap_remove(selected_index),
+                compact_ga_stats: None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod v7_selection_tests {
+    use super::v7_sync_candidate_is_eligible;
+
+    #[test]
+    fn near_optimal_safe_beat_plan_with_early_entry_is_eligible() {
+        assert!(v7_sync_candidate_is_eligible(0.141, 0.162, true, true, 3.1));
+    }
+
+    #[test]
+    fn sync_selection_rejects_late_unsafe_and_over_margin_plans() {
+        assert!(!v7_sync_candidate_is_eligible(
+            0.141, 0.162, true, true, 13.2
+        ));
+        assert!(!v7_sync_candidate_is_eligible(
+            0.141, 0.162, false, true, 3.1
+        ));
+        assert!(!v7_sync_candidate_is_eligible(
+            0.141, 0.167, true, true, 3.1
+        ));
+        assert!(!v7_sync_candidate_is_eligible(
+            0.141, 0.141, true, false, 3.1
+        ));
+    }
+}
+
+#[cfg(test)]
+mod compact_ga_operator_tests {
+    use super::genome_distance;
+    use crate::yukari::genome::{
+        BeatMixBars, HandoffSlot, IncomingCueId, OutgoingCueId, TempoChoice, TransitionGenome,
+    };
+
+    #[test]
+    fn typed_projection_treats_bar_count_and_handoff_as_one_block() {
+        let genome_a = TransitionGenome::BeatMix {
+            exit_cue: OutgoingCueId(1),
+            entry_cue: IncomingCueId(2),
+            bars: BeatMixBars::Bars4,
+            handoff: HandoffSlot::BarLine(2),
+            tempo: TempoChoice::Original,
+        };
+        let genome_b = TransitionGenome::BeatMix {
+            exit_cue: OutgoingCueId(1),
+            entry_cue: IncomingCueId(2),
+            bars: BeatMixBars::Bars8,
+            handoff: HandoffSlot::BarLine(7),
+            tempo: TempoChoice::Original,
+        };
+
+        assert_eq!(genome_distance(genome_a, genome_b), 1);
+    }
+
+    #[test]
+    fn typed_projection_keeps_recipe_changes_outside_same_recipe_neighborhoods() {
+        let beatmix = TransitionGenome::BeatMix {
+            exit_cue: OutgoingCueId(1),
+            entry_cue: IncomingCueId(2),
+            bars: BeatMixBars::Bars4,
+            handoff: HandoffSlot::BarLine(2),
+            tempo: TempoChoice::Original,
+        };
+        let blend = TransitionGenome::Blend {
+            exit_cue: OutgoingCueId(1),
+            entry_cue: IncomingCueId(2),
+            duration: crate::yukari::genome::BlendDuration::FixedSeconds(6),
+            bass_swap: crate::yukari::genome::BassSwapChoice::Middle,
+        };
+
+        assert!(genome_distance(beatmix, blend) > 50);
     }
 }

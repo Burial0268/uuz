@@ -47,6 +47,18 @@ impl Default for MarisaFramework {
 }
 
 impl MarisaFramework {
+    /// Select a compatible objective and student together, preserving both caches.
+    pub fn try_with_fitness(
+        mut self,
+        mode: CompactFitnessMode,
+        model_path: Option<&Path>,
+    ) -> Result<Self> {
+        self.nkd_student = NkdStudentModel::for_run(model_path, mode == CompactFitnessMode::UuzV7)?;
+        self.fitness_mode = mode;
+        Ok(self)
+    }
+
+    /// Legacy 20-feature loader with a fallback prior. Use `try_with_fitness` for v7.
     pub fn with_nkd_student(mut self, model_path: &Path) -> Self {
         self.nkd_student = NkdStudentModel::load_or_default(model_path);
         self

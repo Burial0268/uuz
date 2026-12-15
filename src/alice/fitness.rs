@@ -18,6 +18,26 @@ pub const FITNESS_V3_VERSION: &str = "dsp_v3_physical";
 pub const FITNESS_V4_VERSION: &str = "dsp_v4_length_invariant";
 pub const FITNESS_V5_VERSION: &str = "dsp_v5_musical";
 pub const FITNESS_V6_VERSION: &str = "uuz_v6_full";
+pub const FITNESS_V7_VERSION: &str = "uuz_v7_continuity";
+pub const V7_BASE_WEIGHTS: [f64; 5] = [0.60, 0.12, 0.10, 0.10, 0.08];
+
+/// V7 reuses the rendered v6 objective and adds costs for the music outside
+/// the overlap. Both teacher collection and search must use the same blend.
+pub fn continuity_objective(
+    v6: &ProxyScoreBreakdown,
+    features: [f64; 4],
+    weights: [f64; 5],
+) -> f64 {
+    if !v6.safety_passed {
+        return v6.j_proxy;
+    }
+    let [intro, outro, phrase_cut, energy_change] = features;
+    weights[0] * v6.j_proxy
+        + weights[1] * intro
+        + weights[2] * outro
+        + weights[3] * phrase_cut
+        + weights[4] * energy_change
+}
 
 /// UUZ Unified Resource-Efficient & Musically Constrained Objective (`uuz_v6_full`, 0 MB ML):
 /// Directly instantiates UUZ §2.4:

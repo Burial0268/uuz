@@ -453,7 +453,7 @@ pub fn run_search_method(
 
 // ─── Stratified Valid Sampling & Domain-Aware Operators ──────────────
 
-fn group_by_recipe<'a>(
+pub(super) fn group_by_recipe<'a>(
     feasible_map: &'a BTreeMap<CanonicalKey, DecodedCandidate>,
 ) -> BTreeMap<RecipeKind, Vec<&'a DecodedCandidate>> {
     let mut by_recipe: BTreeMap<RecipeKind, Vec<&'a DecodedCandidate>> = BTreeMap::new();
@@ -825,7 +825,7 @@ fn tournament_select<'a>(
 /// Recipe-compatible grouped crossover:
 /// - Same recipe: exchange cue group, bar/duration group, handoff/effect group.
 /// - Cross recipe: exchange shared exit/entry cues while keeping parent A's recipe structure.
-fn grouped_crossover(
+pub(super) fn grouped_crossover(
     a: TransitionGenome,
     b: TransitionGenome,
     rng: &mut DeterministicRng,
@@ -1026,7 +1026,7 @@ fn mutate_cue_in(id: IncomingCueId, n_in: usize, rng: &mut DeterministicRng) -> 
     IncomingCueId(next)
 }
 
-fn mutate_genome(
+pub(super) fn mutate_genome(
     genome: TransitionGenome,
     ctx: &PairPlanningContext<'_>,
     feasible_by_recipe: &BTreeMap<RecipeKind, Vec<&DecodedCandidate>>,
@@ -1310,4 +1310,76 @@ fn run_ga(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod typed_crossover_tests {
+    use super::{DeterministicRng, grouped_crossover};
+    use crate::yukari::genome::{
+        BassSwapChoice, BeatMixBars, BlendDuration, HandoffSlot, IncomingCueId, OutgoingCueId,
+        RecipeKind, TempoChoice, TransitionGenome,
+    };
+
+    #[test]
+    fn beatmix_crossover_keeps_bar_count_and_handoff_paired() {
+        let parent_a = TransitionGenome::BeatMix {
+            exit_cue: OutgoingCueId(1),
+            entry_cue: IncomingCueId(2),
+            bars: BeatMixBars::Bars4,
+            handoff: HandoffSlot::BarLine(2),
+            tempo: TempoChoice::Original,
+        };
+        let parent_b = TransitionGenome::BeatMix {
+            exit_cue: OutgoingCueId(3),
+            entry_cue: IncomingCueId(4),
+            bars: BeatMixBars::Bars8,
+            handoff: HandoffSlot::BarLine(7),
+            tempo: TempoChoice::FoldedMatch,
+        };
+
+        for seed in 0..64 {
+            let child = grouped_crossover(parent_a, parent_b, &mut DeterministicRng::new(seed));
+            let TransitionGenome::BeatMix { bars, handoff, .. } = child else {
+                panic!("same-recipe crossover changed recipe");
+            };
+            assert!(
+                (bars, handoff) == (BeatMixBars::Bars4, HandoffSlot::BarLine(2))
+                    || (bars, handoff) == (BeatMixBars::Bars8, HandoffSlot::BarLine(7)),
+                "crossover split the compatible bar/handoff block"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_recipe_crossover_keeps_base_recipe_specific_genes() {
+        let base = TransitionGenome::Blend {
+            exit_cue: OutgoingCueId(1),
+            entry_cue: IncomingCueId(2),
+            duration: BlendDuration::FixedSeconds(6),
+            bass_swap: BassSwapChoice::Middle,
+        };
+        let other = TransitionGenome::RingOut {
+            drop_cue: OutgoingCueId(4),
+            entry_cue: IncomingCueId(5),
+            tail: crate::yukari::genome::RingOutDuration::Sec2,
+        };
+
+        for seed in 0..64 {
+            let child = grouped_crossover(base, other, &mut DeterministicRng::new(seed));
+            assert_eq!(child.recipe(), RecipeKind::Blend);
+            let TransitionGenome::Blend {
+                exit_cue,
+                entry_cue,
+                duration,
+                bass_swap,
+            } = child
+            else {
+                panic!("cross-recipe crossover changed the base recipe");
+            };
+            assert!(exit_cue == OutgoingCueId(1) || exit_cue == OutgoingCueId(4));
+            assert!(entry_cue == IncomingCueId(2) || entry_cue == IncomingCueId(5));
+            assert_eq!(duration, BlendDuration::FixedSeconds(6));
+            assert_eq!(bass_swap, BassSwapChoice::Middle);
+        }
+    }
 }

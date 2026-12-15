@@ -21,7 +21,7 @@ use crate::yukari::plan::{CrossfadePlan, Ride, vocal_runs};
 
 pub const RENDERER_VERSION: &str = "offline_mixer_v2";
 pub const METRICS_VERSION: &str = "metrics_v4_uuz";
-pub const ANALYSIS_VERSION: &str = "uuz_saa_v3_stereo_hpss";
+pub const ANALYSIS_VERSION: &str = "uuz_saa_v4_measured_bar_phrases";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OutputFormat {
