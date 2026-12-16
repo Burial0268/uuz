@@ -354,8 +354,12 @@ impl NkdStudentModel {
             )));
         }
         let path = path.unwrap_or_else(|| Path::new(V7_MODEL_PATH));
-        let model =
-            Self::load(path).with_context(|| format!("read NKD model {}", path.display()))?;
+        // Outside the workspace root, use the same checked-in student from the binary.
+        let model = if path == Path::new(V7_MODEL_PATH) && !path.exists() {
+            serde_json::from_str(include_str!("../../models/uuz_nkd_student_v7.json"))?
+        } else {
+            Self::load(path).with_context(|| format!("read NKD model {}", path.display()))?
+        };
         let dim = if v7 { V7_FEATURE_DIM } else { NKD_FEATURE_DIM };
         ensure!(
             model.linear_weights.len() == dim

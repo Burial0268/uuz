@@ -125,8 +125,8 @@ PLANNING & PLAN JSON:
   --planner <NAME>           Base planner: uuz|ga|folia|splayer|melox|time|manual (default: uuz)
   --budget <B>               Search render budget for uuz/ga (default: 8)
   --seed <N>                 Deterministic RNG seed (default: 20261214)
-  --fitness <v6|v7>          Render objective for search (default: v6, v7 protects source content)
-  --nkd-model <JSON>         Override the student for the selected objective
+  --fitness <v6|v7>          Render objective for search (default: v7, which also counts skipped music)
+  --nkd-model <JSON>         Override the student (a v6 student also needs --fitness v6)
   --plan <JSON>              Load exact CrossfadePlan JSON (skips search; CLI flags still override)
   --save-plan <JSON>         Save finalized CrossfadePlan JSON for reproducible editing/replay
 
@@ -187,7 +187,7 @@ where
     let mut budget_b = 8usize;
     let mut seed = 2026_1214u64;
     let mut nkd_model = None;
-    let mut fitness_mode = CompactFitnessMode::UuzV6;
+    let mut fitness_mode = CompactFitnessMode::UuzV7;
     let mut load_plan = None;
     let mut save_plan = None;
     let mut exit_secs = None;
