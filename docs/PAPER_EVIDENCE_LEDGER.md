@@ -20,6 +20,8 @@ What each result supports, what it does not, and how to identify the files behin
 | Structure-aware `CompactGA` | Recorded, tuning pairs only | Slightly lower mean J7 in two runs, by 0.0029 and 0.0023 | Statistical significance, unseen pairs, or audible improvement |
 | Early listening checks | Informal, one listener | Questions for a later study | Any preference claim |
 | [Blind home tests of v7](RESEARCH_LOG.md#11-listening-checks) | Reported by the author, files not checked | Choosing v7 for further work | A general listener preference, or the reason v7 won |
+| [Holdout run of 17 December](RESEARCH_LOG.md#13-holdout-run-of-17-december-2026) | Recorded, eight pairs, reports not checked here | `uuz_nkd_heo` reaches a lower J7 than `compact_ga` at *B* = 16 | Better sound, since J7 is what the method minimizes. The eight secondary tests could not reach significance |
+| [One-listener ballot](RESEARCH_LOG.md#one-listener-ballot-of-17-december) | Recorded, neither repeat consistent | Treating v7 against `CurrentPlanner` as open | A preference in either direction |
 | MUSDB18-HQ and MTG-Jamendo | **Not run** | Nothing | Any claim about other datasets |
 | Listener study | **Not run** | Nothing | Any preference claim |
 
@@ -33,6 +35,8 @@ What each result supports, what it does not, and how to identify the files behin
 | `models/uuz_nkd_student_v7.json` | 2,849 bytes | `7ffc4e6ebd135b6f4ba736990212d954c4c5750e16d141fb2fe40e2b55b5391d` |
 
 Older notes and run reports give the v7 model as 2,981 bytes with hash `72afa9be1bd3a04b5379e3a908af522aeff6b94c860fb863ea32b7c696414078`. That is the same content with Windows (CRLF) line endings. Hash the version stored in Git, with `git show HEAD:models/uuz_nkd_student_v7.json | sha256sum`, so that the result does not depend on the platform.
+
+The holdout run of 17 December used a different v7 student, which is **not** in this repository. Its hash is `56bd6d6902f815a79a6159e974a21a1deb3e9d2c2ef1b96f10635c43407cf7e7`.
 
 ### Recorded runs
 
@@ -98,7 +102,7 @@ Run on Linux with Rust 1.100.1 on 16 December 2026. The code is commit `6db31d6`
 
 ## Before a paper
 
-1. Draw a new holdout with checked artists, aliases and recording families, and store file hashes in its manifest.
+1. Draw a larger holdout with checked artists, aliases and recording families. The eight pairs of 17 December have been used. Check their joint credits too, because the tool that built them did not.
 2. Repeat the main benchmark on it with the current code, frozen settings and at least 10 seeds.
 3. Run the MUSDB18-HQ audits and a check on a second genre-diverse dataset.
 4. Add a beat-alignment measure that does not depend on UUZ's own analysis.

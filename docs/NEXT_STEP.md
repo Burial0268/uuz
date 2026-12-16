@@ -1,6 +1,6 @@
 # Next step: confirm that J7 wins, then find out why
 
-**Status:** updated on 16 December 2026. The first blind tests at home are done, `youmu` now uses v7 by default, and `blind_listen.py` can compare v7 with v6. The steps below have not started. This plan takes priority over the experiment list in the [paper blueprint](PAPER_BLUEPRINT.md#experiments-to-run-in-order).
+**Status:** updated on 17 December 2026. The first blind tests at home are done, a later ballot disagrees with one of them, `youmu` now uses v7 by default, and `blind_listen.py` can compare v7 with v6. The steps below have not started. This plan takes priority over the experiment list in the [paper blueprint](PAPER_BLUEPRINT.md#experiments-to-run-in-order).
 
 ## The question
 
@@ -10,14 +10,15 @@
 
 ## Where we stand
 
-Two [blind tests at home](RESEARCH_LOG.md#11-listening-checks), on songs not used before:
+Three [blind tests](RESEARCH_LOG.md#11-listening-checks), on songs not used before:
 
 | Test | Result | What it supports |
 | --- | --- | --- |
 | J7 against J6 | J7 won all 10 trials, two of them repeats | J7 is the score to continue with |
-| UUZ with J7 against `CurrentPlanner`, the planner taken from GMPlayer | 8 wins, 1 loss and 1 tie in 10 trials, two of them repeats | UUZ is promising as a replacement |
+| UUZ with J7 against `CurrentPlanner`, the planner taken from GMPlayer | 8 wins, 1 loss and 1 tie in 10 trials, two of them repeats | Testing it further |
+| The same comparison, one listener, new pairs | 1 win, 3 losses and 4 ties, with neither repeat consistent | The question is open |
 
-These results justify the next step, but not yet a public claim. The listeners know the project, and there were only a few pairs.
+These results justify the next step, but not yet a public claim. The first listeners know the project, there were only a few pairs, and the last two rows disagree.
 
 **The reason is still open.** J7 differs from J6 in several ways, so its win does not prove that skipped music is what matters. Two facts make it a good guess:
 
@@ -38,7 +39,7 @@ Then add the result of each pair, without song names, to the [research log](RESE
 
 ## Step 2: confirm with new listeners
 
-Freeze J7, its student and the renderer first. The home tests helped to choose J7, so they cannot also confirm it.
+Freeze J7, its student and the renderer first, and commit that student. The home tests helped to choose J7, so they cannot also confirm it.
 
 | Comparison | Question |
 | --- | --- |

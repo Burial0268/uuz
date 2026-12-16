@@ -308,7 +308,17 @@ The author reported two blind tests on 16 December 2026, made by a small group a
 - **Not recorded yet:** the number of listeners and the counts for each of them. The *p* values treat each test as one answer per pair.
 - The listeners know the project and are few. The results favor v7, but they do not show what listeners in general prefer, or why v7 won.
 
-They were used to make v7 the default in `youmu` and the score to continue with. Any confirmation therefore needs new pairs. [Next step](NEXT_STEP.md) has the plan.
+These two tests were used to make v7 the default in `youmu` and the score to continue with. Any confirmation therefore needs new pairs. [Next step](NEXT_STEP.md) has the plan.
+
+### One-listener ballot of 17 December
+
+One listener compared `uuz_nkd_heo` with `CurrentPlanner` on the eight holdout pairs of [section 13](#13-holdout-run-of-17-december-2026), at *B* = 16. The result goes against the home test above.
+
+| Distinct pairs | UUZ preferred | `CurrentPlanner` preferred | Tie | Consistent repeats |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 1 | 3 | 4 | 0 of 2 |
+
+This does not show a preference either way (two-sided sign test on the four decided pairs, *p* = 0.625), and the repeat answers were not reliable. Both results must be reported together. Whether v7 beats `CurrentPlanner` is open.
 
 ## 12. Corrections made on 16 December 2026
 
@@ -326,3 +336,23 @@ Earlier text in this log said the following. The recorded numbers or the code do
 | v7 model size of 2,981 bytes and hash `72afa9be…` | Those belong to the file with Windows line endings. See the [ledger](PAPER_EVIDENCE_LEDGER.md#files-and-hashes) |
 
 The literature survey that used to be here is now in [related work](RELATED_WORK_AND_CLAIM_AUDIT.md).
+
+## 13. Holdout run of 17 December 2026
+
+The numbers are from the [handoff note](../UUZ-Research-Handoff.md). The reports are not in this repository and have not been checked against it. The run used a new manifest with eight tuning and eight holdout pairs, a student trained on the tuning pairs, 10 seeds and J7.
+
+| *B* | `uuz_nkd_heo` | `compact_ga` | `two_stage_top_k` | `current_planner` |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.1510 | 0.1688 | 0.1756 | 0.2268 |
+| 8 | 0.1336 | 0.1588 | 0.1756 | 0.2268 |
+| 16 | 0.1207 | 0.1513 | 0.1694 | 0.2268 |
+| 32 | 0.1172 | 0.1430 | 0.1663 | 0.2268 |
+
+Mean J7, lower is better.
+
+- **Primary comparison**, chosen in advance: `uuz_nkd_heo` minus `compact_ga` at *B* = 16 is −0.0306, with a 95% bootstrap interval of −0.0511 to −0.0122 and *p* = 0.016.
+- **Eight secondary comparisons** with `two_stage_top_k` and `current_planner` all have a Holm-adjusted *p* of 0.0625. With eight pairs, that is the lowest value the first of them could reach, so this test could not pass and says nothing about the difference.
+- **With a limit of 250 ms of CPU time** per search, the difference to `compact_ga` was −0.0316, with an interval of −0.0591 to −0.0077 and *p* = 0.0625.
+- **Eval v2** gave 72.33 to `uuz_nkd_heo`, 63.44 to `compact_ga` and 51.95 to `current_planner`. Across all 88 clips, its correlation with J7 was only 0.05. It also disagreed with the [one listener](#one-listener-ballot-of-17-december).
+
+**Artists.** The tool that built the manifest compared whole credits, so `A, B` and `B` counted as different artists. Check the manifest for joint credits before you call this holdout artist-disjoint.

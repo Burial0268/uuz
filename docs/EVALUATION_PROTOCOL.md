@@ -73,24 +73,25 @@ With v7, `uuz_nkd_heo` does not always return the plan with the lowest J7. It pr
 7. **Keep clips comparable.** All methods for a pair share the same lead-in and total length. Shorter fades are followed by more of track B, not silence. Never normalize loudness per method, because that hides gain and limiter defects.
 8. **Keep MUSDB18-HQ and MTG-Jamendo for the final check.** Do not tune the analyzer, objective or student on either.
 9. **Report spread as well as means**: results by stratum or genre, and the worst decile.
+10. **Check in advance that the test can pass.** With *n* pairs, the exact two-sided sign-flip test cannot give a *p* below 2/2ⁿ. With Holm correction over *m* tests, *m* × 2/2ⁿ must be below 0.05. Eight tests need at least nine pairs, and more to find a realistic effect. `nkd_statistics.py` reports this limit as `smallest_possible_p`.
 
 ## What the tools enforce
 
 | Rule | Status |
 | --- | --- |
 | Judges separate from the optimizer | By convention. No judge output is read by Rust code, but `simple_comparison.json` contains method names and objective scores next to each clip |
-| Artist-disjoint splits | **Not enforced** by `build-manifest`, which skips a pair only if both artists were already used. `build-musdb-manifest` has the same flaw. `distill_nkd_surrogate.py` rejects a manifest with an artist in both splits, but cannot notice this in a tuning-only manifest |
-| Recording families and aliases | Not checked. `blind_listen.py sample` filters by file hash and by artist names in filenames |
+| Artist-disjoint splits | Enforced by `build-manifest`, by every `uuz` command that loads a manifest, and by the trainer. Each name in a joint credit counts. None of them can notice an overlap with a different manifest, so use `--exclude-manifest` |
+| Recording families and aliases | Not checked, apart from identical files and track names |
 | Training on tuning pairs only | Enforced by the trainer and by `compact-ga-ablation` |
 | At least 10 seeds | Enforced by `compact-ga-ablation` and `blind_listen.py pack`, but not by `paper-bench` |
-| Median run exported | `paper-bench` and `compare-simple` export the upper median by each method's own score. `stage2 --export-blind` exports the **best** seed, so do not use it for evaluation |
+| Median run exported | `paper-bench` and `compare-simple` and `stage2 --export-blind` export the upper median by each method's own score |
 | Common clip window | Enforced by `paper-bench` and `compare-simple` within one report, and by `blind_listen.py pack` across two reports |
 | Same seeds and budget in two reports | Enforced by `blind_listen.py pack` |
 | One-time holdout | Not tracked. Record it yourself |
 
-`paper-bench` processes every pair in the manifest and does not report tuning and holdout separately. Join its results to the manifest by `pair_id`, or run it on separate manifests.
+`paper-bench` uses every pair in the manifest unless you pass `--split tuning` or `--split holdout`.
 
-Times from `paper-bench` (`total_wall_ms`) are not a fair comparison of speed. The methods run in a fixed order and share a render cache, so later methods reuse earlier renders.
+Each method and seed starts with an empty render cache. Pairs run in parallel, so compare speed by `thread_cpu_ms`, not by `total_wall_ms`. Reports made before 17 December 2026 shared one cache between methods, and their times are not comparable.
 
 ## Judges
 
@@ -134,7 +135,7 @@ All are measured against the audio outside the fade, and the command prints how 
 
 These commands exist but have not been run on MUSDB18-HQ. `self-test` checks the calculations on synthetic signals only.
 
-- **`audit-vocals`** runs `uuz analyze-track` on each `mixture.wav` and compares its vocal and lead estimates with the true `vocals.wav`. It reports ROC-AUC and PR-AUC for 0.25 s and 2 s windows, counting a window as vocal at a 2%, 5% or 10% energy share. Pass `--uuz-bin target/release/uuz` on Linux and macOS. Clear `--cache-dir` after changing the analyzer, because the cache is keyed by file path.
+- **`audit-vocals`** runs `uuz analyze-track` on each `mixture.wav` and compares its vocal and lead estimates with the true `vocals.wav`. It reports ROC-AUC and PR-AUC for 0.25 s and 2 s windows, counting a window as vocal at a 2%, 5% or 10% energy share. It looks for `uuz` in `target/` and then on the path. Clear `--cache-dir` after changing the analyzer, because the cache is keyed by file path.
 - **`audit-stems`** estimates how long vocals overlap with vocals, and bass with bass, using the true stems. It applies an ideal equal-power fade and a fixed bass swap between 40% and 60% of the fade. **It does not use the gain curve that was rendered**, so treat the result as an approximation. It uses the whole bass stem, with no low-pass filter.
 - **`build-musdb-manifest`** writes pairs marked `holdout`. Check them for shared artists.
 
@@ -161,8 +162,8 @@ One listener cannot establish a general preference. Keep listener answers out of
 | Item | Saved automatically? |
 | --- | --- |
 | Manifest with pairs, splits and paths | Yes, by the manifest commands |
-| SHA-256 of each audio file | Only by `blind_listen.py sample`. `build-manifest` and `build-musdb-manifest` leave it out |
+| SHA-256 of each audio file | Yes, except by `build-musdb-manifest` |
 | Per-run results, with analysis, renderer and fitness versions | Yes, in `simple_runs.jsonl` |
 | Budget, seeds, method summaries and clip hashes | Yes, in `simple_comparison.json` |
-| Git commit, dirty flag, and binary, source and model hashes | Only by `compact-ga-ablation`, in `run_metadata.json`. Record them yourself for other commands |
+| Git commit, dirty flag, and binary, source and model hashes | Yes, by `paper-bench`, `compare-simple`, `stage2` and `compact-ga-ablation`, in a metadata file |
 | Judge output | `ml_blind_eval_v2.json` and `physical_stereo_dynamics_audit.json`. Record the YAMNet file hash yourself |

@@ -51,7 +51,7 @@ Good to know:
 - A negative `--exit` counts back from the end of the audible music in track A. Leave room for the overlap: eight bars last 16 s at 120 BPM and 21 s at 90 BPM. A transition that runs past the end of the track is rejected.
 - `--bars`, `--tempo outgoing` and `--tempo match` need a detected beat grid.
 - `--snap` is skipped with a note if the track has no grid. `--snap downbeat` uses plain beats if the downbeat is unknown.
-- Out-of-range times are errors, but `--handoff`, `--together`, `--gain-b`, `--headroom`, `--lead` and `--tail` are clamped to their limits without a message.
+- Out-of-range values are errors. Nothing is clamped silently.
 - `--planner` selects `uuz` (default), `ga`, `folia`, `splayer`, `melox`, `time` or `manual`. `--budget` sets how many candidates `uuz` and `ga` may render (default 8).
 - Expect seconds, not milliseconds. With two synthetic 96 s tracks on a 6-core Haswell virtual machine, planning at the default budget took about 4.5 s and analysis about 1 s. `--inspect` runs the same search, so it takes at least as long.
 
@@ -90,7 +90,7 @@ Read the [evaluation protocol](docs/EVALUATION_PROTOCOL.md) before comparing met
 
 | `uuz` command | Purpose |
 | --- | --- |
-| `build-manifest --dir DIR` | Analyze a folder of music and choose up to 16 track pairs |
+| `build-manifest --dir DIR` | Analyze music and choose up to 16 track pairs, with no artist in both splits |
 | `analyze-track --audio FILE` | Print one track's analysis as JSON, or write it to the file given by `--out` |
 | `paper-bench` | Compare 11 planning methods and export clips with anonymous names (default objective v6) |
 | `compare-simple` | The same comparison with the older v2 objective as default |
@@ -99,7 +99,7 @@ Read the [evaluation protocol](docs/EVALUATION_PROTOCOL.md) before comparing met
 | `stage0` | Count the candidate space and check that it contains the baseline plans |
 | `stage2`, `run-all` | Do the same, then compare the older search methods on the v1 objective |
 
-Commands that take pairs use a synthetic 12-pair corpus if you omit `--manifest`. The exception is `compact-ga-ablation`, which requires one. `uuz` has no `--help`, and running it without a command starts the full `run-all` benchmark.
+Commands that take pairs use a synthetic 12-pair corpus if you omit `--manifest`. The exceptions are `compact-ga-ablation` and `dump-nkd-dataset`, which require one. `uuz --help` lists the options. Running `uuz` without a command starts the full `run-all` benchmark.
 
 ### Benchmark
 
@@ -113,30 +113,22 @@ python3 scripts/musdb_physical_audit.py audit-clips --report artifacts/bench/sim
 python3 scripts/ml_blind_judge.py --report artifacts/bench/simple_comparison.json
 ```
 
-`build-manifest` scans one folder without recursing and expects names like `Artist - Title.flac`. `ml_blind_judge.py` needs `models/yamnet.onnx` and `models/yamnet_class_map.csv`, which are not in this repository.
+`build-manifest` does not look inside subfolders, and it expects names like `Artist - Title.flac`. Repeat `--dir` for more folders, and use `--exclude-manifest` to leave out artists and tracks from earlier manifests. `paper-bench --split holdout` uses one split only. `ml_blind_judge.py` needs `models/yamnet.onnx` and `models/yamnet_class_map.csv`, which are not in this repository.
 
 ### Train a student
 
-Training must use tuning pairs only. `build-manifest` writes both splits to one file, so extract the tuning pairs first:
+Training uses tuning pairs only:
 
 ```bash
-mkdir -p artifacts/tuning
-python3 - <<'EOF'
-import json
-m = json.load(open("artifacts/corpus/manifest.json"))
-m["pairs"] = [p for p in m["pairs"] if p["split"] == "tuning"]
-json.dump(m, open("artifacts/tuning/manifest.json", "w"), indent=2)
-EOF
-
-./target/release/uuz dump-nkd-dataset --fitness v7 --budget 128 \
-  --manifest artifacts/tuning/manifest.json --out artifacts/teacher
+./target/release/uuz dump-nkd-dataset --fitness v7 --budget 128 --split tuning \
+  --manifest artifacts/corpus/manifest.json --out artifacts/teacher
 
 python3 scripts/distill_nkd_surrogate.py \
-  --dataset artifacts/teacher/nkd_dataset.jsonl --manifest artifacts/tuning/manifest.json \
+  --dataset artifacts/teacher/nkd_dataset.jsonl --manifest artifacts/corpus/manifest.json \
   --cv-report artifacts/teacher/cv.json --out artifacts/teacher/student_v7.json
 ```
 
-Here `--budget` is the number of candidates sampled per pair, with a minimum of 16. Pass the result to `paper-bench` or `youmu` with `--nkd-model`, together with the matching `--fitness`. Without `--out`, the trainer overwrites the checked-in model.
+Here `--budget` is the number of candidates sampled per pair, with a minimum of 16. Pass the result to `paper-bench` or `youmu` with `--nkd-model`, together with the matching `--fitness`. Without `--out`, the trainer overwrites the checked-in model. If the data also has holdout rows, the trainer only reports on them. It needs tuning pairs from at least two unconnected groups of artists.
 
 ### Blind listening
 
@@ -172,12 +164,11 @@ python3 scripts/blind_listen.py pack --manifest artifacts/study/manifest.json \
 
 ## Known limitations
 
-- **Artists can appear in both splits.** `build-manifest` rejects a pair only if *both* artists were already used. Check the split yourself. The trainer notices an overlap only if you give it the full manifest with both splits, and the benchmark never checks.
-- **Only 4/4 is modeled.** If no downbeat is found, every beat is offered as a possible bar line, and bar-structure cues assume that the first detected beat starts a bar.
+- **The artist check relies on file names.** Joint credits such as `A, B & C feat. D` count as four artists. Aliases, spelling variants and covers are not recognized.
+- **Old analysis caches are still used.** `youmu` reuses results saved before 17 December 2026, when bar detection changed. Pass `--no-cache` or delete the cache folder.
+- **Only 4/4 is modeled.** If no downbeat is found, every beat is offered as a possible bar line, and there are no bar-structure cues.
 - **Vocal and lead detection is a heuristic**, not source separation. Its accuracy has not been measured on labeled data.
 - **Some audio problems are reported but not rejected**, including estimated true peaks above full scale and loudness jumps. See [the safety checks](docs/EVALUATION_PROTOCOL.md#safety-checks).
-- **`uuz` does not reject an unknown command.** A misspelled name starts the `run-all` benchmark.
-- **`musdb_physical_audit.py audit-vocals` defaults to `target/release/uuz.exe`.** On Linux and macOS, pass `--uuz-bin target/release/uuz`.
 
 ## Documentation
 
@@ -188,6 +179,7 @@ python3 scripts/blind_listen.py pack --manifest artifacts/study/manifest.json \
 | [Evidence ledger](docs/PAPER_EVIDENCE_LEDGER.md) | What each result supports, with hashes |
 | [Research log](docs/RESEARCH_LOG.md) | Experiments in order, with all recorded numbers |
 | [Paper blueprint](docs/PAPER_BLUEPRINT.md) | Research questions, planned tables and missing experiments |
+| [Research handoff](UUZ-Research-Handoff.md) | The 17 December 2026 holdout run in detail (Chinese) |
 | [Related work](docs/RELATED_WORK_AND_CLAIM_AUDIT.md) | Prior systems, datasets and limits on novelty claims |
 | [Research brainstorm](docs/UUZ-RESEARCH-BRAINSTORM.md) | Ideas for the next experiments. One has been tested so far |
 | [Research direction](docs/UUZ-Research-Direction.md) | The original design proposal (Chinese), marked with what exists |

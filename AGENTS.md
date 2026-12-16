@@ -28,7 +28,7 @@ cargo run --release -p uuz -- analyze-track --audio a.flac   # Analysis as JSON
 cargo run --release -p uuz -- stage0                         # Search-space census, about a minute
 ```
 
-`uuz` has no `--help`. Running it with no command or a misspelled one starts a full benchmark.
+`uuz --help` lists the options. Running `uuz` with no command starts a full benchmark.
 
 ## Code style
 
@@ -61,7 +61,7 @@ Use Rust's `#[test]`. Put unit tests in a `#[cfg(test)]` module in the same file
 Follow [the evaluation protocol](docs/EVALUATION_PROTOCOL.md):
 
 - Choose settings on tuning pairs only. Never use holdout scores, Eval v2 scores or listener answers to choose a candidate, weight or model.
-- Check that no artist is in both splits. `build-manifest` does not guarantee it.
+- Keep each artist in one split. The tools check names in joint credits, but not aliases.
 - Pass `--out` to `distill_nkd_surrogate.py`. Without it, the script overwrites the checked-in model.
 
 ## Documentation

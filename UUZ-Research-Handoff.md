@@ -1,6 +1,6 @@
 # UUZ 研究交接
 
-更新时间为 2026-12-17。本文记录 artist-disjoint v2 的冻结配置、代码修复、完整 holdout 运行和仍受外部条件限制的评测。所有输入音频和生成结果都留在本机。当前改动尚未提交或推送。
+更新时间为 2026-12-17。本文记录 artist-disjoint v2 的冻结配置、代码修复、完整 holdout 运行和仍受外部条件限制的评测。所有输入音频和生成结果都留在本机。代码改动已提交并推送到 `main`（`3885d68`）。
 
 ## 研究问题与评测边界
 
@@ -45,7 +45,7 @@ Student 在 256 条 holdout 教师记录上的 MAE 为 0.0380，平均逐 pair K
 
 预先指定的主比较是 B=16 冷缓存下 UUZ NKD HEO 对 Compact GA。先在每个歌曲对内平均 seed，HEO 减去 GA 的平均差为 -0.03063，95% 配对 bootstrap 区间为 [-0.05105, -0.01223]，精确双侧配对置换 p 值为 0.015625。方向有利于 HEO。该结论限于当前 8 个 holdout pair 和冻结的 J7。
 
-次要比较覆盖 B=4、8、16、32 下 HEO 对 Two-stage Top-K 和 Current Planner，共 8 项。按预设 Holm 校正后，调整 p 值均为 0.0625，因此本轮没有次要比较通过 0.05 阈值。各项原始 p 值、区间和歌曲对明细保存在 `artifacts/research_20261217/artist_disjoint_v2/holdout_cold_secondary_holm.json` 及各预算目录的 `stats_heo_vs_*.json`。
+次要比较覆盖 B=4、8、16、32 下 HEO 对 Two-stage Top-K 和 Current Planner，共 8 项。按预设 Holm 校正后，调整 p 值均为 0.0625，因此本轮没有次要比较通过 0.05 阈值。8 对样本的精确检验最小 p 值为 2/2⁸ = 0.0078，乘以 8 项后为 0.0625，所以该检验在设计上无法通过，不能据此判断差异是否存在。各项原始 p 值、区间和歌曲对明细保存在 `artifacts/research_20261217/artist_disjoint_v2/holdout_cold_secondary_holm.json` 及各预算目录的 `stats_heo_vs_*.json`。
 
 固定 CPU 敏感性运行使用 B=16、每次方法运行 250 ms 线程 CPU 上限和相同的 10 个 seed。命令显式加载冻结 Student。运行元数据显示每条记录都带有 250 ms 限额。HEO 减去 Compact GA 的均值差为 -0.03157，95% 配对 bootstrap 区间为 [-0.05909, -0.00767]，精确双侧 p 值为 0.0625。区间和置换检验在 8 对样本上给出不同的阈值判断，应同时报告，不能称为确认性优势。
 
@@ -69,7 +69,7 @@ B=16 HEO 对 Current Planner 的盲听 pilot 已生成。入口为 `artifacts/re
 
 本轮验证通过 `cargo fmt --all --check`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 和 Python 脚本测试。最近完整 Rust 测试为 uuz 36 项、uuz CLI 6 项、uuz-saa 38 项、youmu 3 项。Python 全量测试 28 项通过，其中统计与物理审计脚本有 7 项定向测试。
 
-当前工作保留在本地，未创建 commit，也未推送。继续处理时先运行 `git status --short --branch`，并保留已有修改。Holdout 结果已公开用于本轮报告，不应再据此更改 Student、J7 权重、搜索配置或方法定义。若进行结果驱动的调整，应使用新版本和未触碰过的 holdout。
+代码已提交为 `3885d68`，冻结 Student 尚未入库。继续处理时先运行 `git status --short --branch`，并保留已有修改。Holdout 结果已公开用于本轮报告，不应再据此更改 Student、J7 权重、搜索配置或方法定义。若进行结果驱动的调整，应使用新版本和未触碰过的 holdout。
 
 ## 仍待外部条件满足的事项
 
