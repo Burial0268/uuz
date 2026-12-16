@@ -1,101 +1,106 @@
-# UUZ Paper Evidence Ledger
+# Evidence ledger
 
-This ledger separates measured results from exploratory evidence and planned work. It is a drafting aid, not a substitute for the full run artifacts. The current local run records are under the ignored `artifacts/` directory. Do not publish local audio paths, unlicensed audio, or private blind-session keys.
+What each result supports, what it does not, and how to identify the files behind it. Use this when you write a claim. Full tables are in the [research log](RESEARCH_LOG.md), and terms are defined in the [evaluation protocol](EVALUATION_PROTOCOL.md).
 
-## Scope and target definitions
+**Every real-music result here is recorded, not reproducible from this repository.** The reports, manifests, datasets and audio stay on the machine that ran them, under the ignored `artifacts/` directory. To cite a number, keep its report and check the report's hash first.
 
-The paper studies track-to-track transitions between two finished recordings. It does not study playlist ordering or multitrack stem mixing.
+## Status of each result
 
-- `J6` is the rendered signal objective `uuz_v6_full`.
-- `J7` is `uuz_v7_continuity`, which combines `J6` with intro-loss, outro-loss, phrase-cut, and energy-discontinuity costs.
-- The frozen iteration4 coefficient vector is `[0.75, 0.08, 0.06, 0.07, 0.04]` in that order.
-- The NKD student predicts `J7` for candidate ranking. It does not provide human-preference labels.
-- `uuz_saa_v4_measured_bar_phrases` is the corrected analysis version used by the checked-in v7 student. Earlier datasets and caches from prior analysis versions are historical and must not be pooled with these results.
+| Result | Status | Supports | Does not support |
+| --- | --- | --- | --- |
+| Size of the synthetic search space | **Reproduced** 16 December 2026 | 12 synthetic pairs have 1,349 to 39,493 distinct transitions each, and all spaces contain both baseline plans | Anything about quality or real music |
+| Size of the real search space | Recorded, before the phrase-cue correction | 16 pairs, mean about 79,000 candidates, reduced to 2,188 | Other genres, or the current analyzer |
+| Failures of objectives v1 and v2 | Recorded, synthetic audio | Optimizing a flawed score can make other measurements worse | A general theory of proxy failure |
+| v3 to v6 benchmarks | Recorded, before the correction | On these 16 pairs, search with rendered feedback scored higher on Eval v1 or v2 than the single-plan methods | Listener preference, the current code, or an unseen holdout. The pairs were in use while objectives and judge were revised |
+| `uuz_nkd_heo` is the best method | Recorded, same limits | It had the highest average Eval v2 score at *B* = 4, 8 and 16 | A clear lead over random search at *B* = 4, where random scored higher on the holdout half |
+| v6 student | Recorded, after the correction | Leave-one-pair-out Spearman 0.499 and top-4 regret 0.0192 for predicting J6 | Predicting quality |
+| v7 student | Recorded, after the correction | Spearman 0.549 and top-4 regret 0.0149 for predicting J7, in seven artist groups | Predicting quality, or other music. Four of its inputs are part of the target |
+| Larger students | Recorded | Trees did not help on eight tuning pairs | That nonlinear models cannot help with more data |
+| 0.75 weights with the beat-sync rule | Recorded, tuning pairs only | It met limits that were set in advance | Generalization. One changed pair decided the outcome |
+| Structure-aware `CompactGA` | Recorded, tuning pairs only | Slightly lower mean J7 in two runs, by 0.0029 and 0.0023 | Statistical significance, unseen pairs, or audible improvement |
+| Early listening checks | Informal, one listener | Questions for a later study | Any preference claim |
+| [Blind home tests of v7](RESEARCH_LOG.md#11-listening-checks) | Reported by the author, files not checked | Choosing v7 for further work | A general listener preference, or the reason v7 won |
+| MUSDB18-HQ and MTG-Jamendo | **Not run** | Nothing | Any claim about other datasets |
+| Listener study | **Not run** | Nothing | Any preference claim |
 
-## Evidence status
+## Files and hashes
 
-| Topic | Status | What the evidence supports | What it does not support |
-|---|---|---|---|
-| Search-space census and baseline coverage | Measured locally | The recorded synthetic pilot and 16-pair local music corpus, with the exact baselines and budgets in `docs/RESEARCH_LOG.md` | Universal coverage, broad genre generalization, or superiority over unmeasured systems |
-| v7 student | Tuning-only grouped diagnostics | 2,981-byte additive-ridge student, 24 scalar inputs, 1,024 safe candidates from eight tuning pairs, seven artist-connected folds, mean group-CV Spearman 0.549, and mean Top-4 regret 0.0149 against the frozen 0.75-weight `J7` | Listener preference, cross-corpus generalization, or benefit from a larger student |
-| Student capacity | Current experiment favors the compact form | The trainer compared ridge, shallow trees, and blends. The selected tree weight is zero on the available tuning groups | A general conclusion that nonlinear students cannot help with more independent data |
-| Iteration4 bounded beat-sync selector | Tuning gate passed on the specified local split | The frozen 0.75 profile met the recorded tuning guardrails under the documented render budget | Holdout success or preference quality |
-| Structure-aware `CompactGA` operators | Two measured tuning-only ablations | At `C = 22.55088 ms`, structure-aware mean `J7` was 0.16020 versus 0.16311, but no paired search hit `C`. At `C = 2 ms`, means were 0.16244 versus 0.16478, with 35 structured wins, 40 ties, and 13 numeric wins. The latter is descriptive evidence under an active compute cap. | Listener preference, holdout generalization, or independent-sample inference. Full-reference construction is an uncapped offline exhaustive pass, not part of `B` or `C`, and required 32,487 additional renderer attempts on this tuning set. |
-| Small listening pilot | Exploratory and inconclusive | A limited pilot can inform questions for a later study | Listener preference, reliable win rates, or a verified independent-holdout result |
-| MUSDB18-HQ and MTG-Jamendo | Planned frozen zero-shot evaluation | Nothing until a manifest-backed evaluation is run | Any completed cross-corpus or multi-genre result |
-| Confirmatory human preference study | Not yet run | Nothing beyond the exploratory pilot above | Population-level preference or a confidence interval generalizable to listeners and artists |
+### In this repository
 
-The listening pilot's source provenance is insufficient to certify an independent holdout. Its results are excluded from v7 training, tuning, and selection. Individual tracks, ballots, trial mappings, session keys, and free-text comments are excluded from this repository.
+| File | Size | SHA-256 |
+| --- | ---: | --- |
+| `models/uuz_nkd_student.json` (v6) | 1,940 bytes | `78fd11a0aa9dc4478f66195326c3e2bc51b4394623023fbe0948535eaabdd751` |
+| `models/uuz_nkd_student_v7.json` | 2,849 bytes | `7ffc4e6ebd135b6f4ba736990212d954c4c5750e16d141fb2fe40e2b55b5391d` |
 
-## Reproduction record for the current v7 pilot
+Older notes and run reports give the v7 model as 2,981 bytes with hash `72afa9be1bd3a04b5379e3a908af522aeff6b94c860fb863ea32b7c696414078`. That is the same content with Windows (CRLF) line endings. Hash the version stored in Git, with `git show HEAD:models/uuz_nkd_student_v7.json | sha256sum`, so that the result does not depend on the platform.
 
-The following values identify the local, frozen experiment. Track names and audio files remain local and should not be copied into a public paper artifact unless licensing permits it.
+### Recorded runs
 
-| Item | Value |
-|---|---|
-| Corrected analysis version | `uuz_saa_v4_measured_bar_phrases` |
-| Fitness version | `uuz_v7_continuity` |
-| Tuning manifest SHA-256 | `7bbbb8a48faa60f43a4244de41bacdff04c9172baf29d0b36d0ccd343c666d17` |
-| Candidate dataset SHA-256 | `aeca066c637b725ad0b1fafc84e3c532e49566a5edbe14d2858392bc73ab5ec5` |
-| Current grouped-CV report SHA-256 | `7aaa4a23237e139b6db8b0de307b49fd542fc70cbeef0010dca1b87388400ee3` |
-| Frozen v7 student SHA-256 | `72afa9be1bd3a04b5379e3a908af522aeff6b94c860fb863ea32b7c696414078` |
-| Release binary SHA-256 | `0c1288d0c31676cbf0df9023ad1b204869e08299340ce92e5b326e9400032775` |
-| Search budget and seeds | `B = 16`, eleven seeds `20261214 + 7919 * i` |
+All runs used eight tuning pairs, *B* = 16 and seeds `20261214 + 7919 × i` for `i` from 0 to 10. The tuning manifest is `7bbbb8a48faa60f43a4244de41bacdff04c9172baf29d0b36d0ccd343c666d17`.
 
-The comparison report identifies the frozen experiment. Raw listening responses and session metadata remain outside this repository.
+**v7 student and weight selection**
 
-The candidate dataset stores the original safe `J7` labels with source weights `[0.60, 0.12, 0.10, 0.10, 0.08]`. The iteration4 grouped-CV run reconstructs the rendered `J6` component from those tuning-only labels and continuity features, then evaluates the frozen `[0.75, 0.08, 0.06, 0.07, 0.04]` target. `cv_final.json` is a separate evaluation of the source 0.60 profile. Its higher Spearman and lower regret do not replace the metrics for the selected 0.75 model. Two serialized dataset snapshots have different SHA values because their metadata differs, while their 1,024 canonical candidate keys, feature vectors, and stored teacher scores match row-for-row. Cite the objective weights and CV report digest with any reported number.
+| File | SHA-256 |
+| --- | --- |
+| Training data, 1,024 rows | `aeca066c637b725ad0b1fafc84e3c532e49566a5edbe14d2858392bc73ab5ec5` |
+| Cross-validation report | `7aaa4a23237e139b6db8b0de307b49fd542fc70cbeef0010dca1b87388400ee3` |
+| Program | `0c1288d0c31676cbf0df9023ad1b204869e08299340ce92e5b326e9400032775` |
 
-## Reproduction record for the first structure-aware operator ablation
+The training data holds J7 scores computed with the older weights, `[0.60, 0.12, 0.10, 0.10, 0.08]`. The trainer recovers J6 from them and recomputes J7 with the current weights. A second file, `cv_final.json`, evaluates the older weights. Its better figures do not describe the current model. Two copies of the dataset have different hashes because of metadata, but the same rows.
 
-This tuning-only ablation compares numeric and structure-aware `CompactGA` proposals under the frozen v7 `J7` objective. The paired comparison uses eight tuning pairs, seven connected artist groups, eleven fixed seeds, `B = 16`, and `C = 22.55088 ms`. The cap was calibrated to 1.10 times the numeric operator-time P90 of 20.5008 ms. No paired run reached the cap, so this run measures the operator change under a binding render limit and a non-binding compute limit.
+**First ablation, *C* = 22.55088 ms**
 
-The mean paired `J7` delta was -0.00291, with 40 structure-aware wins, 32 ties, and 16 numeric wins across 88 repeated pair-seed searches. Mean regret to the fully rendered finite reference was 0.03022 for the structure-aware arm and 0.03313 for the numeric arm. These are descriptive tuning-set proxy results. The 88 pair-seed comparisons are not independent observations, and `J7` is not a human preference label.
+| File | SHA-256 |
+| --- | --- |
+| Report | `d4c79d55fc7af426c476f3d54334d85d7bb376117a9279595a27efbc1593e2c5` |
+| Run metadata | `b312a1b84b4c9cc85c94a53c3a8ec76efbffd51f51c6030efd48657d6c8cdbe4` |
+| Program | `f3f7b7e7c74b5905fe76fbc5ff10451c669f79ba262741a0f438b965d6fa5655` |
 
-Reference construction included all 32,480 compact candidates and seven additional distinct planner anchors. The loop is bounded by the candidate-pool size and fully traverses that pool. It required 32,487 renderer attempts plus nine cache hits. The `B` render limit and `C` compute cap apply to paired searches, while this reference pass is accounted as offline evaluation. Summed per-pair reference wall time was 3,394.37 seconds. One pair contributed 16,810 compact candidates and 2,186.49 seconds of reference wall time. The whole process peak working set was 1,669,132,288 bytes. Report this reference cost separately in resource comparisons.
+**Second ablation, *C* = 2 ms**
 
-| Reproduction input | Value |
-|---|---|
-| Tuning manifest SHA-256 | `7bbbb8a48faa60f43a4244de41bacdff04c9172baf29d0b36d0ccd343c666d17` |
-| Frozen v7 student SHA-256 | `72afa9be1bd3a04b5379e3a908af522aeff6b94c860fb863ea32b7c696414078` |
-| Release binary SHA-256 | `f3f7b7e7c74b5905fe76fbc5ff10451c669f79ba262741a0f438b965d6fa5655` |
-| Ablation report SHA-256 | `d4c79d55fc7af426c476f3d54334d85d7bb376117a9279595a27efbc1593e2c5` |
-| Search budget and seeds | `B = 16`, eleven seeds `20261214 + 7919 * i` |
+| File | SHA-256 |
+| --- | --- |
+| Report | `99b63a1022aa510e7b0af63aa7e6fb12e4ddd27ce4732d463f0397efa4a7b8d4` |
+| Run metadata | `acc7adf9bc47fca78a99bfbd912863b6b25bf08c715e5b44d34d41219a1c0765` |
+| Program | `b3bb774d1e2e6300a80c2c9dc5d05424b5c6f0b91a04cc256b9aba7326018336` |
 
-The report is stored locally at `artifacts/compact_ga_ablation_v1/compact_ga_ablation.json`. Its run metadata records the worktree as dirty, so the release binary digest and source digests in `run_metadata.json` are required when reproducing the result. The reference must be reused or separately charged in any follow-up ablation.
+Both ablations ran with uncommitted changes, so a commit hash alone does not identify their code. Use the source hashes in `run_metadata.json`.
 
-## Reproduction record for the 2 ms compute-cap follow-up
+The second run reused the first run's exhaustive reference. The program checked the manifest hash, analysis, renderer and objective versions, student version and weights, pair IDs and candidate counts. It did **not** check the model file's hash. The first report predates the digest of the candidate list, so that check was skipped too.
 
-This follow-up used the same eight tuning pairs, eleven seeds, `B = 16`, frozen student, and `J7`. It set `C = 2 ms` and reused the verified full-reference report from the first ablation. The reuse checks covered the manifest, objective and software versions, model weights, pair IDs, compact-space sizes, and compact-space hashes. It therefore avoided 32,487 renderer attempts and 56.57 minutes of reference rendering.
+## Checks made on the current code
 
-The numeric arm's mean `J7` was 0.16478, compared with 0.16244 for the structure-aware arm. Paired delta was -0.00233, with 35 structured wins, 40 ties, and 13 numeric wins across 88 repeated pair-seed searches. The cap was reached in 40 numeric runs and 38 structured runs. The arms averaged 13.53 and 13.78 renderer calls per search, respectively. All 1,191 numeric and 1,213 structure-aware rendered candidates passed the recorded safety gates. Interpret this as small-sample tuning evidence against the frozen proxy. Listening preference and generalization remain untested.
+Run on Linux with Rust 1.100.1 on 16 December 2026. The code is commit `6db31d6` plus that day's changes to `youmu`, `paper-bench` and `blind_listen.py`. The rows from `self-test` down were checked before those changes:
 
-| Reproduction input | Value |
-|---|---|
-| Tuning manifest SHA-256 | `7bbbb8a48faa60f43a4244de41bacdff04c9172baf29d0b36d0ccd343c666d17` |
-| Reused full-reference report SHA-256 | `d4c79d55fc7af426c476f3d54334d85d7bb376117a9279595a27efbc1593e2c5` |
-| Follow-up report SHA-256 | `99b63a1022aa510e7b0af63aa7e6fb12e4ddd27ce4732d463f0397efa4a7b8d4` |
-| Run metadata SHA-256 | `acc7adf9bc47fca78a99bfbd912863b6b25bf08c715e5b44d34d41219a1c0765` |
-| Search budget and seeds | `B = 16`, eleven seeds `20261214 + 7919 * i` |
-| Compute cap | `C = 2 ms` |
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace` | 70 passed |
+| Python unit tests | 21 passed |
+| `cargo fmt --all --check` | Passed |
+| Default `paper-bench` clips before and after the changes | Identical (44 clips, synthetic) |
+| `musdb_physical_audit.py self-test` | Passed |
+| `uuz stage0` on the synthetic corpus | Matches the research log |
+| README commands on synthetic tracks | Ran, some with smaller budgets. `ml_blind_judge.py` and the MUSDB18-HQ audits were not run |
+| `uuz compact-ga-ablation` on eight synthetic pairs | Started, but stopped unfinished after more than 15 minutes |
+| `cargo clippy` | Not run, not installed |
+| Real-music benchmarks | Not run, no audio available |
 
-The report is stored locally at `artifacts/compact_ga_ablation_c2ms_v1/compact_ga_ablation.json`. Use the original reference report with `--reference-report` for an exact reproduction on this tuning set. The run metadata records dirty-worktree source and binary digests.
+## Rules for claims
 
-## Manuscript claim controls
+- Say "predicts J7" or "ranks candidates for J7", never "predicts quality".
+- With each number, give the corpus, split, pair count, seeds, *B*, code version, model hash and metric version.
+- Do not combine results from before and after the phrase-cue correction.
+- Do not call the original eight holdout pairs unseen.
+- Count pairs or artist groups as the sample size, not pairs multiplied by seeds.
+- Report the exhaustive reference separately from search cost. It took 32,487 renders.
+- Compare resources only with figures from primary sources or matched measurements.
+- Do not claim to be first, or better than a system that was not tested under the same protocol.
 
-- Describe the reported student metrics as tuning-group prediction of `J7`.
-- Report exact corpus, split, candidate count, artist grouping, seeds, render budget, software revision, model digest, and metric definitions with each result.
-- Keep single-listener pilot comments and defect tags descriptive. Do not use them to update `J7`, v7, or search settings.
-- Present the 2026 DJustify paper as a preprint and compare only task scope and source-reported deployment details.
-- Make resource comparisons only from primary-source specifications or matched local measurements.
-- Label cross-corpus audits, larger human studies, independent beat-alignment audits, and larger-student experiments as future work until completed.
-- Do not claim firstness, general-purpose listening quality, or superiority over systems that have not been evaluated under a matched protocol.
+## Before a paper
 
-## Remaining work before a full paper evaluation
-
-1. Recover or reconstruct the missing legacy artist manifest, then decide whether the iteration5 set can be certified as independent. If it cannot, keep it pilot-only and draw a new set from a provenance-audited source.
-2. Freeze a new artist-disjoint holdout after all tuning choices. Include recording-family and metadata-alias checks.
-3. Run the already implemented waveform and MUSDB18-HQ audit commands on frozen manifests. Record run outputs and hashes. Independent beat alignment remains a separate implementation task.
-4. Design a multi-listener study with predeclared sample size, effect target, power analysis, exclusions, repeat-reliability rule, tie handling, and crossed-effects analysis.
-5. Only after increasing the number of independent tuning artist groups, compare additive ridge with low-capacity nonlinear students. Promote a model only if grouped tuning metrics, worst-pair regret, safety, and resource costs justify it, followed by evaluation on a new untouched holdout.
-6. Complete a broader primary-source literature review before selecting the final venue and making novelty claims.
+1. Draw a new holdout with checked artists, aliases and recording families, and store file hashes in its manifest.
+2. Repeat the main benchmark on it with the current code, frozen settings and at least 10 seeds.
+3. Run the MUSDB18-HQ audits and a check on a second genre-diverse dataset.
+4. Add a beat-alignment measure that does not depend on UUZ's own analysis.
+5. Run a listening study with several listeners and a plan written in advance.
+6. Commit the code before each run, and archive the reports together with their hashes.

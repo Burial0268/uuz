@@ -1,36 +1,73 @@
-# Repository Guidelines
+# Repository guidelines
 
-## Project Structure & Module Organization
+## Layout
 
-This Rust 2024 workspace has three packages.
+This Rust 2024 workspace has three packages:
 
-- `uuz` contains the library (`src/lib.rs`) and research CLI (`src/main.rs`). In `src/`, `marisa` coordinates the pipeline, `yukari` plans transitions, `alice` optimizes them, `reimu` renders audio, and `patchouli` manages caches and reports.
-- `crates/uuz-saa/` implements feature extraction (`satori`), beat detection (`sakuya`), and structural analysis (`sanae`). Put shared signal processing here.
-- `crates/youmu/` provides the two-track mixing CLI.
+- `uuz` (root): the library and the research CLI. In `src/`, `yukari` builds cue points, plans and rule-based planners. `alice` holds the search methods, objectives and student model. `reimu` decodes, mixes, renders and measures. `sakuya` aligns beats and stretches tempo. `patchouli` handles caches, corpora and reports. `marisa` is the library entry point that `youmu` uses.
+- `crates/uuz-saa/`: signal analysis. `satori` extracts features, `sakuya` finds tempo and beats, and `sanae` finds sections. Put shared signal processing here. `src/satori` and `src/sanae` only re-export it.
+- `crates/youmu/`: the two-track mixing CLI.
 
-Offline Python tools live in `scripts/`. The default distilled model is `models/uuz_nkd_student.json`. Keep local audio out of Git and write generated mixes, caches, and reports under the ignored `artifacts/` directory.
+Python tools are in `scripts/`. Student models are in `models/`: `uuz_nkd_student_v7.json` for v7 (default in `youmu`) and `uuz_nkd_student.json` for v6 (default in `paper-bench`). Both load by path relative to the working directory, so run programs from the workspace root.
 
-## Build, Test, and Development Commands
+Keep audio out of Git. `.gitignore` covers FLAC but not MP3 or WAV. Write mixes, caches and reports under the ignored `artifacts/` directory.
 
-Run these from the workspace root. Substitute local audio paths for the example filenames.
+## Commands
 
-- `cargo build --release --workspace` builds both CLIs and the libraries.
-- `cargo test --workspace` runs all packages’ tests.
-- `cargo run --release -p uuz -- analyze-track --audio a.flac` prints track analysis as JSON.
-- `cargo run --release -p youmu -- a.flac b.flac --inspect` lists cues and transition candidates without rendering a WAV.
+The build needs a C++ compiler and libclang. The Python tools need NumPy.
 
-## Coding Style & Naming Conventions
+```bash
+cargo build --release --workspace
+cargo test --workspace
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+python3 -m unittest discover -s scripts -p 'test_*.py'
 
-Use four-space indentation, `snake_case` for modules and functions, `UpperCamelCase` for types, and `SCREAMING_SNAKE_CASE` for constants. Check formatting with `cargo fmt --all --check` and lint with `cargo clippy --workspace --all-targets`. Keep unrelated formatting changes out of your patch.
+cargo run --release -p youmu -- a.flac b.flac --inspect      # Cues and plans, no WAV
+cargo run --release -p uuz -- analyze-track --audio a.flac   # Analysis as JSON
+cargo run --release -p uuz -- stage0                         # Search-space census, about a minute
+```
 
-## Testing Guidelines
+`uuz` has no `--help`. Running it with no command or a misspelled one starts a full benchmark.
 
-Use Rust’s built-in `#[test]` harness. Place unit tests in a nearby `#[cfg(test)]` module and cross-module scenarios in `src/lib.rs`. Name tests after observable behavior. For example, run `cargo test -p uuz-saa trailing_silence_becomes_its_own_section` to check section boundaries.
+## Code style
 
-No minimum coverage percentage is configured. For search changes, verify repeatability with a fixed seed and budget. For rendering changes, check timing and gain across sample rates.
+- Four-space indentation, `snake_case` functions and modules, `UpperCamelCase` types, `SCREAMING_SNAKE_CASE` constants.
+- Keep unrelated formatting changes out of a patch.
+- Reject invalid plans with a reason. Do not repair them silently.
 
-Follow [the evaluation protocol](docs/EVALUATION_PROTOCOL.md). Tune only on the tuning split. Keep holdout results and blind judge scores out of candidate selection.
+## Versions
 
-## Commit & Pull Request Guidelines
+Cached results and student models are only valid for the code that made them. When behavior changes, also change the matching constant:
 
-With no commit history yet, prefer short imperative subjects such as `Fix downbeat detection in quiet intros`. In pull requests, explain the behavior change, link relevant issues, and list tests run. For benchmark claims, include the manifest, seeds, render budget, and before-and-after results.
+| Change | Constant |
+| --- | --- |
+| Analysis output | `ANALYSIS_VERSION` in `src/reimu/renderer.rs` |
+| Rendered audio | `RENDERER_VERSION` in `src/reimu/renderer.rs` |
+| Render measurements | `METRICS_VERSION` in `src/reimu/renderer.rs` |
+| Objective | The matching `FITNESS_*_VERSION` in `src/alice/fitness.rs` |
+
+A new `ANALYSIS_VERSION` makes the v7 student fail to load until it is retrained. The v6 student is not checked, so retrain it as well.
+
+## Tests
+
+Use Rust's `#[test]`. Put unit tests in a `#[cfg(test)]` module in the same file, and tests across modules in `src/lib.rs`. Name them after behavior, for example `trailing_silence_becomes_its_own_section`.
+
+- For search changes, check that the same seed and budget give the same result.
+- For rendering changes, check timing and gain at more than one sample rate.
+
+## Experiments
+
+Follow [the evaluation protocol](docs/EVALUATION_PROTOCOL.md):
+
+- Choose settings on tuning pairs only. Never use holdout scores, Eval v2 scores or listener answers to choose a candidate, weight or model.
+- Check that no artist is in both splits. `build-manifest` does not guarantee it.
+- Pass `--out` to `distill_nkd_surrogate.py`. Without it, the script overwrites the checked-in model.
+
+## Documentation
+
+State each fact in one place and link to it: results in [the research log](docs/RESEARCH_LOG.md), what they support in [the evidence ledger](docs/PAPER_EVIDENCE_LEDGER.md), and rules and metrics in [the protocol](docs/EVALUATION_PROTOCOL.md). Copy numbers from a report, not from another document. Code comments refer to sections 2.4, 2.5 and 3 of `docs/UUZ-Research-Direction.md`, so keep those numbers.
+
+## Commits and pull requests
+
+Use short imperative subjects, such as `Align phrase cues to measured beat grids`. In a pull request, explain the change in behavior, link issues and list the tests you ran. For benchmark claims, include the manifest hash, seeds, render budget, and results before and after.

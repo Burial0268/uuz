@@ -1,110 +1,168 @@
-# Independent Evaluation Protocol (独立 Eval 规范)
+# Evaluation protocol
 
-**Purpose**: Define an auditable separation between **what the optimizer minimizes** and **how transition quality is judged**. This protocol reduces circularity and metric leakage when each freeze, manifest, and artifact is recorded and checked. It does not by itself guarantee that a run is leakage-free.
+This document defines what UUZ optimizes, how results must be judged, and which of those rules the tools actually enforce. Following it reduces circular evaluation and data leakage. It does not prove that a given run is free of them.
 
----
+## Terms
 
-## 1. Strict Firewall Principle (优化器与评测器完全隔离)
+| Term | Meaning |
+| --- | --- |
+| *B* | Maximum number of distinct candidates a search may render |
+| *C* | Optional cap on search time outside rendering (used by `compact-ga-ablation`) |
+| J6 | The rendered signal objective `uuz_v6_full`. Lower is better |
+| J7 | `uuz_v7_continuity`: J6 plus four costs for skipped or interrupted music. Lower is better |
+| Student | A linear model that predicts J6 or J7 from features, without rendering |
+| Eval v2 | The waveform judge in `scripts/ml_blind_judge.py`. Higher is better |
+| Tuning / holdout | Pairs used to make choices / pairs kept aside for the final check |
 
-For the frozen iteration4/5 experiment, `J6` denotes `uuz_v6_full`. `J7` denotes `uuz_v7_continuity`, formed from `J6` and four source-continuity costs with frozen weights `[0.75, 0.08, 0.06, 0.07, 0.04]`. The arithmetic NKD student is trained only on tuning-split `J7` labels and predicts candidate scores. It does not replace the rendered objective or act as an independent evaluator. A different objective or weight vector is a different experiment version.
+Always name the objective version. "J_uuz" in code and old notes can mean J6 or J7.
+
+## The optimizer's objective
+
+### Safety checks
+
+A render is rejected, and scores 2 plus its J6 value, if any of these is true:
+
+- It contains a non-finite sample.
+- It consumed the wrong number of source frames, or read outside either track.
+- The sample peak inside the fade exceeds +0.5 dBFS.
+- The overlap limiter reduced the level by more than 8 dB.
+
+True peak (estimated with 4× interpolation), loudness jumps and the level step after the fade are measured and reported. **They do not cause a rejection.** A clip can therefore pass and still have true peaks above 0 dBTP.
+
+### J6
+
+J6 is a weighted sum of 13 penalties, each limited to the range 0 to 1. The weights add up to 1.
+
+| Penalty | Weight | Measures |
+| --- | ---: | --- |
+| Spectral step, jerk, shock | 0.11, 0.11, 0.13 | Change between frames in 24 log-mel bands, beyond what the surrounding music shows |
+| Momentary loudness | 0.12 | Jumps in 400 ms RMS level. This is plain RMS, not K-weighted LUFS |
+| Post-fade step | 0.06 | Level change when the fade ends |
+| Low-band and mid-band clash | 0.09, 0.03 | Time when both tracks are strong below 300 Hz, and from 300 to 4,000 Hz |
+| Harmonic clash | 0.07 | Dissonance between the two rendered signals, and the distance between their keys |
+| Beat and groove | 0.09 | Beat-grid phase error and drum-onset alignment |
+| Lead and vocal clash | 0.08 | Overlapping lead sounds in the center of the two rendered signals, and overlapping vocals as estimated by the analyzer |
+| Phrase and texture | 0.05 | Distance from bar, phrase and low-density points |
+| Tempo change | 0.04 | Size and speed of time stretching |
+| Limiter activity | 0.02 | Amount and duration of limiting |
+
+### J7
+
+For a safe render:
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│  OPTIMIZER SIDE (Resource-Constrained Runtime / Offline) │
-│  - Inputs: Track A/B audio -> Structural DSP Analysis    │
-│  - Search: Rules / TopK / Random / HillClimb / HybridEA  │
-│  - Final rendered objective: versioned J7 pure DSP       │
-│  - Optional student: CPU arithmetic prediction of J7     │
-│  - Output: Rendered 48 kHz Stereo WAV + Blind ID         │
-└───────────────────────────┬──────────────────────────────┘
-                            │  ONLY raw blinded WAV files
-                            │  (+ common clip window) cross
-                            │  the firewall! No plan, no
-                            │  method name, no J_dsp!
-                            ▼
-┌──────────────────────────────────────────────────────────┐
-│  INDEPENDENT EVALUATION SIDE (External Referees)         │
-│  1. Ground-Truth Physical Audit (planned corpus runs)    │
-│  2. Independent Pretrained Music-ML Judges (Eval v2)     │
-│  3. Blinded Human Pairwise Preference Study              │
-└──────────────────────────────────────────────────────────┘
+J7 = w0·J6 + w1·intro_loss + w2·outro_loss + w3·phrase_cut + w4·energy_discontinuity
 ```
 
-### Non-Negotiable Anti-Leakage Rules
+- **Intro loss and outro loss**: audible music skipped in track B or left unplayed in track A. Passages with lead activity count more, and silence does not count.
+- **Phrase cut**: sustained music that continues across an entry or exit point, weighted up inside a phrase or section.
+- **Energy discontinuity**: sudden changes in level or percussion across the handoff.
 
-1. **Evaluation Firewall**: For a frozen experiment, no independent pretrained judge or human rating from its holdout may affect `J7`, student training, offspring screening, early stopping, or candidate selection. The NKD student is an optimizer-side arithmetic predictor trained on tuning-only `J7` targets. It is not an independent evaluator. A later change informed by holdout results is a new experiment and requires a fresh untouched holdout.
-2. **Strict Tuning vs. Holdout Split**:
-   - Split strictly by **artist / recording family** (no remasters, acoustic versions, or same-album tracks across splits).
-   - Fitness weights, GA hyperparameters, and budget `B` are tuned **only on tuning split**, then frozen (git SHA + config JSON + manifest SHA-256) before touching holdout.
-   - Any post-hoc tweak after inspecting holdout results opens a **new experiment version** with a fresh holdout.
-3. **Fair Representative Selection (No Cherry-Picking)**:
-   - Stochastic search methods run `S >= 10` fixed seeds with identical seed list and unique render budget `B`.
-   - Never export "best seed" WAVs for evaluation; export the **median-seed** candidate (or evaluate across multiple seeds and report mean ± std + paired cluster bootstrap CI).
-4. **Common Listening Clip Normalization Rule**:
-   - All arms for the same track pair share identical pre-context (`lead_seconds`), identical total clip duration (shorter fades padded with steady post-fade Track B playback, never silence), and fixed pair-level loudness baseline — **never** per-candidate loudness normalization, which would mask gain/limiter defects.
-5. **Zero-Shot Cross-Corpus & Cross-Genre Generalization Gate (Anti-Overfitting)**:
-   - UUZ is a **general-purpose** automixing system; hyperparameters, `J_uuz` weights, `uuz-saa` heuristics, and `NkdStudentModel` must **never** be tuned on `MUSDB18-HQ` or specialized to a single genre (e.g., EDM-only or pop-only).
-   - Freeze the full optimizer and NKD student on the tuning split, then run **zero-shot** evaluation on unseen artist-disjoint holdout splits and multi-genre external corpora (`MUSDB18-HQ`, `MTG-Jamendo`).
-   - Always report **stratum/genre breakdowns and worst-tail (P90/worst-decile) defect rates** alongside overall means so localized overfitting or fragile failure modes cannot hide behind averages.
+A rejected render keeps its J6 failure score. The current weights are `[0.75, 0.08, 0.06, 0.07, 0.04]`, stored in `models/uuz_nkd_student_v7.json`. Earlier runs used `[0.60, 0.12, 0.10, 0.10, 0.08]`. J7 values from different weight vectors are not comparable.
 
----
+With v7, `uuz_nkd_heo` does not always return the plan with the lowest J7. It prefers a safe, beat-synced plan whose J7 is within 0.025 of the minimum and whose entry point is at most 10 s into track B.
 
-## 2. Evaluation Suite and Implementation Status
+## Rules
 
-The suite below mixes implemented tools with proposed audits. A script or subcommand existing in the repository does not mean that its corpus evaluation has been run. Manuscript results must cite a completed run and its frozen manifest, configuration, and output hashes.
+1. **Keep judges out of the optimizer.** Eval v2 scores and listener answers must not affect the objective, the student, the search settings or the choice of candidate.
+2. **Split by artist and recording family.** Remasters, live and acoustic versions, and tracks from one album belong in the same split.
+3. **Tune on tuning pairs only, then freeze.** Record the commit, settings, model hash and manifest hash before you run the holdout.
+4. **A holdout is used once.** If its results lead to a change, that is a new experiment and it needs new holdout pairs.
+5. **Use at least 10 fixed seeds** for stochastic methods, with the same seeds and the same *B* for every method.
+6. **Export the median run, never the best one.**
+7. **Keep clips comparable.** All methods for a pair share the same lead-in and total length. Shorter fades are followed by more of track B, not silence. Never normalize loudness per method, because that hides gain and limiter defects.
+8. **Keep MUSDB18-HQ and MTG-Jamendo for the final check.** Do not tune the analyzer, objective or student on either.
+9. **Report spread as well as means**: results by stratum or genre, and the worst decile.
 
-Lessons from the local Eval v1 and v2 runs are recorded in `docs/RESEARCH_LOG.md`. DNSMOS reached `1.10 / 5.0` on the tested mastered-music clips. In that local comparison, the cumulative embedding detour also varied with transition duration. These observations motivate metric changes for the tested corpus. They are not universal claims about DNSMOS or every embedding metric.
+## What the tools enforce
 
-### Eval v2 Pillar A — Length-Invariant Neural Music Continuity (Independent Pretrained Models)
+| Rule | Status |
+| --- | --- |
+| Judges separate from the optimizer | By convention. No judge output is read by Rust code, but `simple_comparison.json` contains method names and objective scores next to each clip |
+| Artist-disjoint splits | **Not enforced** by `build-manifest`, which skips a pair only if both artists were already used. `build-musdb-manifest` has the same flaw. `distill_nkd_surrogate.py` rejects a manifest with an artist in both splits, but cannot notice this in a tuning-only manifest |
+| Recording families and aliases | Not checked. `blind_listen.py sample` filters by file hash and by artist names in filenames |
+| Training on tuning pairs only | Enforced by the trainer and by `compact-ga-ablation` |
+| At least 10 seeds | Enforced by `compact-ga-ablation` and `blind_listen.py pack`, but not by `paper-bench` |
+| Median run exported | `paper-bench` and `compare-simple` export the upper median by each method's own score. `stage2 --export-blind` exports the **best** seed, so do not use it for evaluation |
+| Common clip window | Enforced by `paper-bench` and `compare-simple` within one report, and by `blind_listen.py pack` across two reports |
+| Same seeds and budget in two reports | Enforced by `blind_listen.py pack` |
+| One-time holdout | Not tracked. Record it yourself |
 
-The implemented YAMNet evaluator is `scripts/ml_blind_judge.py`. Its outputs are independent measurements on the evaluated WAVs, not ground truth or listener-quality labels. Any additional embedding model or aesthetic score below is proposed until a versioned implementation and frozen run are recorded. Metrics are computed from blinded waveforms and use context-relative comparisons where specified.
+`paper-bench` processes every pair in the manifest and does not report tuning and holdout separately. Join its results to the manifest by `pair_id`, or run it on separate manifests.
 
-1. **Relative Per-Frame Neural Excess Step & Jerk** (e.g., YAMNet / MERT / Music-CLAP embeddings `e(t)`):
-   $$\Delta_{\text{step}} = \max\!\left(0,\; \overline{\text{step}}(\text{seam}) - \frac{\overline{\text{step}}(\text{pre\_A}) + \overline{\text{step}}(\text{post\_B})}{2}\right)$$
-   $$\Delta_{\text{jerk}} = \max\!\left(0,\; \text{jerk}(\text{seam}) - \frac{\text{jerk}(\text{pre\_A}) + \text{jerk}(\text{post\_B})}{2}\right)$$
-   - Measures whether the transition introduces **excess timbral instability beyond the natural musical movement of Track A and Track B**, completely invariant to 4-bar vs 8-bar vs 16-bar duration.
-2. **Peak Seam Cosine Shock**: $\max_{t \in \text{seam}} (1 - \cos(e(t), e(t+1)))$ relative to context 95th percentile (catches abrupt cuts, harsh filter snaps, clipping).
-3. **Music Aesthetic Quality** (recommended upgrade for camera-ready paper): **Meta AudioBox Aesthetics** (`PQ`, `CE` at seam vs `pre_A`/`post_B` context) — trained specifically on music/audio rather than noisy speech.
+Times from `paper-bench` (`total_wall_ms`) are not a fair comparison of speed. The methods run in a fixed order and share a render cache, so later methods reuse earlier renders.
 
-### Eval v2 Pillar B — Independent Acoustic & Ground-Truth Structural Audit
+## Judges
 
-The offline commands `audit-clips`, `audit-vocals`, `audit-stems`, and `build-musdb-manifest` are implemented in `scripts/musdb_physical_audit.py`. They analyze exports and do not feed scores into the optimizer. Actual MUSDB18-HQ results remain unverified until that dataset-specific evaluation is run and recorded. The script's `self-test` only checks code paths on synthetic fixtures.
+### Eval v2: waveform score
 
-Proposed audit work, not present in the current script:
-1. **Independent Beat Alignment Error (ms)**:
-   - Select and version an independent beat tracker, or use ground-truth beat annotations on a licensed corpus, then measure beat/downbeat phase offset across the seam. Report the tracker, weights, preprocessing, and inference cost. This check avoids validating the optimizer's beat estimate against itself.
+`ml_blind_judge.py` reads only each clip's audio and its fade position when it scores. It combines seven penalties into a score from 0 to 100:
 
-The following MUSDB18-HQ audits are implemented but still require a frozen corpus run before they can support a result claim.
-2. **Ground-Truth Stem Audit (Zero-Shot Holdout Only)**:
-   - **Front-End 0 MB Vocal/Lead Detection Audit (`audit-vocals`)**: Run frozen `uuz analyze-track` on `mixture.wav` only (never stems); evaluate `foreground.vocalLikelihood`, `foreground.leadSalience`, and legacy `vocalActivity.risk` against ground-truth `vocals.wav` activity across **0.25 s** and **2.0 s** windows. Report pooled and per-track ROC-AUC and PR-AUC and threshold sensitivity at 2%, 5%, and 10% vocal energy share. If an energy baseline is added, define its frequency range and windowing in advance and compute it on the same frozen corpus.
-   - **Ground-Truth Stem Overlap (`audit-stems`)**: Offline post-hoc slicing of ground-truth `vocals.wav` and `bass.wav` over `[start_a, start_a + fade]` and `[entry_b, entry_b + fade]`, weighted by the rendered crossfade gain envelope and the modeled `bass_swap` attenuation. Report the resulting simultaneous vocal and sub-220 Hz bass overlap estimates without running stem separation at runtime.
-   - On unseparated real tracks: run independent pretrained singing-voice detection (YAMNet `Singing + Speech` frame probabilities on isolated `a_only`/`b_only` stems).
-3. **Waveform-Only Stereo Field & Dynamic Range Preservation Audit (`audit-clips`, inspired by `sony/fxnorm-automix`)**:
-   - Strictly computed from **blinded stereo 48 kHz WAVs** in sorted `blind_id` order, completely **length-invariant and context-relative** (`seam` vs `pre_A`/`post_B`):
-     - **3-Band Stereo Panning Continuity (`excess_pan_drift_{low,mid,high}`)**: Frame-wise L/R energy balance $P_b(t) = (E_{L,b}(t) - E_{R,b}(t)) / (E_{L,b}(t) + E_{R,b}(t) + \epsilon)$ in low (`<250 Hz`), mid (`250–2500 Hz`), and high (`2500–16000 Hz`) bands; measures excess frame-to-frame panning drift in seam above context.
-     - **Mid/Side Stereo Width Continuity (`excess_ms_width_jump`)**: $W(t) = E_{\text{side}}(t) / (E_{\text{mid}}(t) + E_{\text{side}}(t) + \epsilon)$; catches stereo collapse to mono or abrupt spatial jumps during overlap.
-     - **Dynamic Crest-Factor Preservation (`excess_crest_drop_db`)**: Frame-wise peak-to-RMS crest factor $C(t) = 20\log_{10}(\text{peak}(t)/\text{rms}(t))$; measures $\max(0, \bar{C}_{\text{ctx}} - \bar{C}_{\text{seam}})$ to detect hidden limiter squashing or dynamic pumping that loudness-smoothness metrics alone miss.
-     - **IEC 61672-1 A-Weighted Sum/Diff (`M/S`) Spectral Excess Step (`aw_mid_excess_step_db`, `aw_side_excess_step_db`)**: Context-relative per-frame spectral step on A-weighted `L+R` and `L-R` log-magnitude spectra, adapted from `fxnorm-automix` `StereoLoss` into a reference-free transition smoothness audit.
-4. **Safety & Continuity Hard Gates**:
-   - Finite PCM, exact source frame accounting, fade-window peak/true-peak headroom, overlap limiter reduction, and ITU-R BS.1770 400 ms momentary loudness jump + post-fade step (`|post_step_db|`).
+```text
+score = 100 × (1 − penalty)
 
-### Eval v2 Pillar C — Blinded Human Preference Study
+penalty = 0.22·step + 0.22·jerk + 0.18·shock      change in YAMNet embeddings
+        + 0.12·purity                             drop in YAMNet music probability
+        + 0.12·loudness_jump + 0.07·loudness_jerk 400 ms RMS level
+        + 0.07·post_step                          level change after the fade
+```
 
-- **Primary format**: Blinded A/B pairwise preference with an explicit tie option. ABX is a discrimination test and must be reported separately if used. Optional MUSHRA ratings answer a different question and require their own references, anchors, and analysis plan.
-- **Controls**:
-  - Randomized blind clip IDs (`clip_xxxxxxxx.wav`) and balanced Left/Right ordering.
-  - **20% hidden repeat trials** (with L/R flipped) to quantify intra-rater consistency.
-  - Primary prompt: *"Which transition sounds more natural, emotionally coherent, and preferable to listen to?"* (Left / Right / Tie), plus optional defect tags (`rhythm_unstable`, `energy_dip_or_bump`, `low_band_crowded`, `vocal_clash`, `abrupt_cut`, `emotional_break`, `harsh_effect`).
-- **Statistics**:
-  - Before a confirmatory study, preregister the number of listeners and artist-disjoint pairs, the target effect and power calculation, inclusion and exclusion rules, tie handling, and a minimum repeat-reliability criterion. Do not infer a population preference from a one-listener pilot.
-  - Report win, tie, and loss counts. Use a crossed-effects model for listener and track pair, or a bootstrap that resamples both clusters, to estimate uncertainty. State the model and interval method.
-  - Report Spearman correlation between **Eval v2 ML Judges** and **Human Preference** separately from **optimizer `J7`** correlation.
+Step, jerk, shock and parts of the other terms are measured relative to the audio before and after the fade.
 
----
+Limits of this score:
 
-## 3. Reproducibility & Artifact Manifest Checklist
+- It is not a measure of listener preference. Its weights and scales were set by hand.
+- **It is only partly independent of J6.** Both penalize change relative to context, loudness jumps and the post-fade step. A high score for a method that minimizes J6 is partly expected.
+- It was revised while the same 16 pairs were in use, so past scores on those pairs are exploratory.
+- It has no term for rhythm or harmony.
+- Its Spearman correlation does not handle ties.
 
-Every evaluation run must save:
-- `manifest.json`: track paths (local only, never redistributed), content SHA-256, artist family, split (`tuning` / `holdout`), stratum.
-- `simple_comparison.json` / `stage2_runs.jsonl`: repo commit/version, fitness version, renderer version, budget `B`, seed set, per-run wall time, cache hit rate, canonical key, and full metrics.
-- `ml_blind_clips/` + `ml_blind_eval.json`: blinded WAV SHA-256 digests, model filenames/versions, per-clip raw metrics, and de-blinded summary tables.
+An earlier version used DNSMOS, a speech-quality model. It returned about 1.10 out of 5 for every clip and was removed. The [research log](RESEARCH_LOG.md#3-synthetic-audio-and-pretrained-models) discusses this.
+
+### Stereo and dynamics audit
+
+`musdb_physical_audit.py audit-clips` works on any `simple_comparison.json` and needs no reference audio. For each clip it reports:
+
+- Drift in left-right balance, in three bands split at 250 and 2,500 Hz
+- Jumps in mid/side width, and loss of width
+- Loss of crest factor, which can reveal over-limiting
+- Spectral steps in A-weighted mid and side signals
+
+All are measured against the audio outside the fade, and the command prints how each one correlates with fade length.
+
+### MUSDB18-HQ audits
+
+These commands exist but have not been run on MUSDB18-HQ. `self-test` checks the calculations on synthetic signals only.
+
+- **`audit-vocals`** runs `uuz analyze-track` on each `mixture.wav` and compares its vocal and lead estimates with the true `vocals.wav`. It reports ROC-AUC and PR-AUC for 0.25 s and 2 s windows, counting a window as vocal at a 2%, 5% or 10% energy share. Pass `--uuz-bin target/release/uuz` on Linux and macOS. Clear `--cache-dir` after changing the analyzer, because the cache is keyed by file path.
+- **`audit-stems`** estimates how long vocals overlap with vocals, and bass with bass, using the true stems. It applies an ideal equal-power fade and a fixed bass swap between 40% and 60% of the fade. **It does not use the gain curve that was rendered**, so treat the result as an approximation. It uses the whole bass stem, with no low-pass filter.
+- **`build-musdb-manifest`** writes pairs marked `holdout`. Check them for shared artists.
+
+### Not implemented
+
+- Beat alignment measured with an independent beat tracker or annotated beats. Today the beat score relies on UUZ's own onset analysis.
+- Audiobox Aesthetics or other embedding models as a second judge.
+
+## Listening study
+
+`blind_listen.py` runs a blind A/B comparison with a tie option. It randomizes file names, balances left and right, and repeats 20% of trials with the sides swapped. Listeners can mark defects and add notes. It can compare two methods from one report, or one method from each of two reports. The scorer counts preferences per pair and repeat agreement, and leaves out pairs where both clips are identical. It reads one ballot at a time. It does not compute confidence intervals or significance.
+
+Before a study that should support a claim, write down:
+
+- The number of listeners and pairs, with a power calculation
+- Who is excluded and why, including a minimum repeat agreement
+- How ties are treated
+- The analysis, which must account for both listeners and pairs (a crossed-effects model, or a bootstrap over both)
+
+One listener cannot establish a general preference. Keep listener answers out of tuning. Do not commit ballots, session keys, trial mappings or local audio.
+
+## What to save with every run
+
+| Item | Saved automatically? |
+| --- | --- |
+| Manifest with pairs, splits and paths | Yes, by the manifest commands |
+| SHA-256 of each audio file | Only by `blind_listen.py sample`. `build-manifest` and `build-musdb-manifest` leave it out |
+| Per-run results, with analysis, renderer and fitness versions | Yes, in `simple_runs.jsonl` |
+| Budget, seeds, method summaries and clip hashes | Yes, in `simple_comparison.json` |
+| Git commit, dirty flag, and binary, source and model hashes | Only by `compact-ga-ablation`, in `run_metadata.json`. Record them yourself for other commands |
+| Judge output | `ml_blind_eval_v2.json` and `physical_stereo_dynamics_audit.json`. Record the YAMNet file hash yourself |
