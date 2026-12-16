@@ -28,6 +28,35 @@ class ListeningTests(unittest.TestCase):
             self.assertEqual({ab.credits(p)[0] for p in paths}, set("01234567"))
             self.assertNotIn("0 - Title.mp3", [p.name for p in paths])
 
+    def test_draw_excludes_prior_audio_hashes_across_multiple_directories(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            reused = first / "0 - NewName.flac"
+            reused.write_bytes(b"previous recording bytes")
+            (second / "1 - NewTrack.flac").write_bytes(b"new recording bytes 1")
+            (first / "2 - Another.flac").write_bytes(b"new recording bytes 2")
+            (second / "3 - Third.flac").write_bytes(b"new recording bytes 3")
+            (first / "4 - Fourth.flac").write_bytes(b"new recording bytes 4")
+            (second / "5 - Fifth.flac").write_bytes(b"new recording bytes 5")
+            (first / "6 - Sixth.flac").write_bytes(b"new recording bytes 6")
+            (second / "7 - Seventh.flac").write_bytes(b"new recording bytes 7")
+            (first / "8 - Eighth.flac").write_bytes(b"new recording bytes 8")
+            previous = root / "previous.json"
+            ab.write(previous, {"pairs": [{
+                "track_a_path": "Old Artist - Old Song.flac",
+                "track_b_path": "Alias Artist - New Alias.flac",
+                "track_b_sha256": ab.sha256(reused),
+            }]})
+
+            manifest = ab.sample([first, second], [previous], [], 4, 9)
+            selected = [Path(pair[f"track_{side}_path"]).name
+                        for pair in manifest["pairs"] for side in "ab"]
+            self.assertNotIn(reused.name, selected)
+            self.assertEqual(len(selected), 8)
+
     def test_trials_are_balanced_and_repeats_are_spaced_and_reversed(self):
         for seed in range(20):
             trials = list(ab.schedule(range(8), ["first", "second"], seed))

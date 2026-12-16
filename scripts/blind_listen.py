@@ -41,20 +41,40 @@ def credits(path):
     return [name.strip() for name in names if name.strip()]
 
 
-def sample(directory, previous, exclude, count, seed):
+def sample(directories, previous, exclude, count, seed):
     """Pick one recording per artist, then pair by a seeded shuffle without scoring audio."""
     if count < 4 or count % 4:
         raise ValueError("Use a positive multiple of four pairs for 20% repeats")
+    if isinstance(directories, (str, Path)):
+        directories = [Path(directories)]
+    else:
+        directories = [Path(path) for path in directories]
+    if not directories or any(not path.is_dir() for path in directories):
+        raise ValueError("Each music source must be an existing directory")
     rng = random.Random(seed)
     blocked = {unicodedata.normalize("NFKC", a).casefold().strip() for a in exclude}
+    blocked_hashes = set()
     for path in previous:
         for pair in read(path)["pairs"]:
             for side in ("a", "b"):
-                blocked.update(credits(Path(pair[f"track_{side}_path"])))
+                track_path = Path(pair[f"track_{side}_path"])
+                digest = pair.get(f"track_{side}_sha256")
+                if digest:
+                    blocked_hashes.add(digest)
+                elif track_path.is_file():
+                    blocked_hashes.add(sha256(track_path))
+                try:
+                    blocked.update(credits(track_path))
+                except ValueError:
+                    if not digest and not track_path.is_file():
+                        raise ValueError(
+                            f"Previous track has neither parseable credits nor a usable hash: {track_path}"
+                        )
 
     # Collapse duplicate encodings before the draw. Prefer lossless copies.
     recordings = {}
-    for path in sorted(directory.rglob("*")):
+    audio_paths = sorted(path for directory in directories for path in directory.rglob("*"))
+    for path in audio_paths:
         if path.is_file() and path.suffix.lower() in (".flac", ".mp3"):
             name = unicodedata.normalize("NFKC", path.stem).casefold()
             if name not in recordings or path.suffix.lower() == ".flac":
@@ -62,10 +82,18 @@ def sample(directory, previous, exclude, count, seed):
     pool = list(recordings.values())
     rng.shuffle(pool)
     eligible = []
+    unparsed_candidate_count = 0
     for path in pool:
-        names = credits(path)
+        try:
+            names = credits(path)
+        except ValueError:
+            unparsed_candidate_count += 1
+            continue
         if blocked.isdisjoint(names):
-            eligible.append((names[0], path.resolve()))
+            digest = sha256(path)
+            if digest in blocked_hashes:
+                continue
+            eligible.append((names[0], path.resolve(), digest))
             blocked.update(names)
     if 2 * count > len(eligible):
         raise ValueError(f"Requested {count} pairs from {len(eligible)} eligible artists")
@@ -75,8 +103,7 @@ def sample(directory, previous, exclude, count, seed):
         a, b = eligible[2 * i : 2 * i + 2]
         pair = dict(pair_id=f"random_{i + 1:02}", stratum="random", split="holdout",
                     artist_family=f"{a[0]}__to__{b[0]}")
-        for side, (_, path) in zip("ab", (a, b)):
-            digest = sha256(path)
+        for side, (_, path, digest) in zip("ab", (a, b)):
             if digest in hashes:
                 raise ValueError(f"Duplicate source bytes at {path}")
             hashes.add(digest)
@@ -84,7 +111,8 @@ def sample(directory, previous, exclude, count, seed):
             pair[f"track_{side}_sha256"] = digest
         pairs.append(pair)
     return dict(version="random_ab_v1", seed=seed, eligible=len(eligible), pairs=pairs,
-                excluded_artists=exclude, previous_manifests=[sha256(p) for p in previous])
+                excluded_artists=exclude, unparsed_candidate_count=unparsed_candidate_count,
+                previous_manifests=[sha256(p) for p in previous])
 
 
 def schedule(pairs, methods, seed):
@@ -205,7 +233,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     draw = sub.add_parser("sample")
-    draw.add_argument("--dir", required=True, type=Path)
+    draw.add_argument("--dir", required=True, type=Path, action="append")
     draw.add_argument("--previous", required=True, type=Path, action="append")
     draw.add_argument("--exclude-artist", action="append", default=[])
     draw.add_argument("--pairs", type=int, default=8)

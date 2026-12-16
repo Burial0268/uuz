@@ -160,10 +160,10 @@ python scripts/musdb_physical_audit.py audit-clips \
 
 ### 7. Randomized offline A/B listening
 
-Use Python 3.11+ and a library of `Artist - Title.flac` or `.mp3` files. Supply all previously used manifests via repeated `--previous` flags. The sampler filters filename credits and duplicate encodings. Review album credits, aliases and alternate recordings separately. Use `--exclude-artist` for additional exclusions. A pair count divisible by four gives exactly 20% repeat trials. Save the draw, model and search configuration before rendering.
+Use Python 3.11+ and libraries of `Artist - Title.flac` or `.mp3` files. Repeat `--dir` for multiple source folders and `--previous` for every previously used manifest. The sampler excludes recorded source hashes and filename credits, then collapses duplicate encodings. Review album credits, aliases and alternate recordings separately. Use `--exclude-artist` for additional exclusions. A pair count divisible by four gives exactly 20% repeat trials. Save the draw, model and search configuration before rendering.
 
 ```bash
-python scripts/blind_listen.py sample --dir /path/to/music \
+python scripts/blind_listen.py sample --dir /path/to/music-a --dir /path/to/music-b \
   --previous artifacts/real_corpus/manifest.json --pairs 8 --out artifacts/study
 ./target/release/uuz paper-bench --manifest artifacts/study/manifest.json \
   --fitness v6 --budget 8 --seeds 11 --out artifacts/study/private
