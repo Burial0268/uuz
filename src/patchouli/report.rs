@@ -276,8 +276,8 @@ pub fn run_stage2_benchmark(
         ..ContextPolicy::default()
     };
 
-    // Pairs are completely independent, so running each pair on its own scoped worker thread
-    // with a private RenderCache preserves 100% determinism while utilizing all CPU cores.
+    // Each pair runs on its own worker, and every method/seed gets a fresh cache so render
+    // budgets cannot depend on method order or reuse work from a different search run.
     let per_pair_results: Vec<(PairStage2Summary, Vec<SearchRunReport>, usize, usize, usize)> =
         std::thread::scope(|scope| {
             let handles: Vec<_> = pairs
@@ -285,15 +285,18 @@ pub fn run_stage2_benchmark(
                 .zip(feasible_maps)
                 .map(|(pair, feasible_map)| {
                     scope.spawn(move || {
-                        let mut cache = RenderCache::default();
                         let ctx =
                             PairPlanningContext::build(config, &pair.analysis_a, &pair.analysis_b);
                         let n = feasible_map.len();
                         let mut pair_runs: Vec<SearchRunReport> = Vec::new();
+                        let mut pair_cache_entries = 0usize;
+                        let mut pair_cache_hits = 0usize;
+                        let mut pair_cache_misses = 0usize;
 
                         for det_method in
                             [SearchMethod::CurrentPlanner, SearchMethod::TimeCrossfade]
                         {
+                            let mut cache = RenderCache::default();
                             let r = run_search_method(
                                 det_method,
                                 pair,
@@ -306,11 +309,15 @@ pub fn run_stage2_benchmark(
                                 policy,
                                 &mut cache,
                             );
+                            pair_cache_entries += cache.len();
+                            pair_cache_hits += cache.hits;
+                            pair_cache_misses += cache.misses;
                             pair_runs.push(r);
                         }
 
                         let exhaustive_ran = n <= budget_b;
                         if exhaustive_ran {
+                            let mut cache = RenderCache::default();
                             let r = run_search_method(
                                 SearchMethod::Exhaustive,
                                 pair,
@@ -323,6 +330,9 @@ pub fn run_stage2_benchmark(
                                 policy,
                                 &mut cache,
                             );
+                            pair_cache_entries += cache.len();
+                            pair_cache_hits += cache.hits;
+                            pair_cache_misses += cache.misses;
                             pair_runs.push(r);
                         }
 
@@ -333,6 +343,7 @@ pub fn run_stage2_benchmark(
                             SearchMethod::GaSeeded,
                         ] {
                             for &seed in seeds {
+                                let mut cache = RenderCache::default();
                                 let r = run_search_method(
                                     method,
                                     pair,
@@ -345,6 +356,9 @@ pub fn run_stage2_benchmark(
                                     policy,
                                     &mut cache,
                                 );
+                                pair_cache_entries += cache.len();
+                                pair_cache_hits += cache.hits;
+                                pair_cache_misses += cache.misses;
                                 pair_runs.push(r);
                             }
                         }
@@ -358,7 +372,13 @@ pub fn run_stage2_benchmark(
                             exhaustive_ran,
                             methods,
                         };
-                        (summary, pair_runs, cache.len(), cache.hits, cache.misses)
+                        (
+                            summary,
+                            pair_runs,
+                            pair_cache_entries,
+                            pair_cache_hits,
+                            pair_cache_misses,
+                        )
                     })
                 })
                 .collect();
@@ -545,11 +565,16 @@ pub fn generate_blind_listening_package(
 
     for pair in pairs {
         let best_of = |method: SearchMethod| -> Option<(CrossfadePlan, CanonicalKey)> {
-            runs.iter()
+            let matching: Vec<&SearchRunReport> = runs
+                .iter()
                 .filter(|r| r.pair_id == pair.pair_id && r.method == method)
-                .filter_map(|r| r.best.as_ref())
-                .min_by(|a, b| a.j_proxy.total_cmp(&b.j_proxy))
-                .map(|b| (b.plan.clone(), b.canonical_key.clone()))
+                .filter(|r| r.best.is_some())
+                .collect();
+            let selected = median_index_by_score(&matching, |run| {
+                run.best.as_ref().expect("filtered above").j_proxy
+            })?;
+            let best = matching[selected].best.as_ref()?;
+            Some((best.plan.clone(), best.canonical_key.clone()))
         };
 
         let Some((planner_plan, planner_key)) = best_of(SearchMethod::CurrentPlanner) else {
@@ -566,11 +591,21 @@ pub fn generate_blind_listening_package(
         let simple = [SearchMethod::UniformRandom, SearchMethod::LocalHillClimb]
             .into_iter()
             .filter_map(|m| {
-                runs.iter()
+                let matching: Vec<&SearchRunReport> = runs
+                    .iter()
                     .filter(|r| r.pair_id == pair.pair_id && r.method == m)
-                    .filter_map(|r| r.best.as_ref())
-                    .min_by(|a, b| a.j_proxy.total_cmp(&b.j_proxy))
-                    .map(|b| (m, b.plan.clone(), b.canonical_key.clone(), b.j_proxy))
+                    .filter(|r| r.best.is_some())
+                    .collect();
+                let selected = median_index_by_score(&matching, |run| {
+                    run.best.as_ref().expect("filtered above").j_proxy
+                })?;
+                let best = matching[selected].best.as_ref()?;
+                Some((
+                    m,
+                    best.plan.clone(),
+                    best.canonical_key.clone(),
+                    best.j_proxy,
+                ))
             })
             .min_by(|a, b| a.3.total_cmp(&b.3));
 
@@ -704,6 +739,19 @@ pub fn generate_blind_listening_package(
     Ok(())
 }
 
+fn median_index_by_score<T>(values: &[T], score: impl Fn(&T) -> f64) -> Option<usize> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut indexes: Vec<usize> = (0..values.len()).collect();
+    indexes.sort_by(|&a, &b| {
+        score(&values[a])
+            .total_cmp(&score(&values[b]))
+            .then(a.cmp(&b))
+    });
+    Some(indexes[indexes.len() / 2])
+}
+
 // ─── Same-Cost Compact Benchmark + Blind ML Eval Export ──────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -757,6 +805,22 @@ pub struct SimpleArmClip {
     pub plan_has_bass_swap: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparisonCacheMode {
+    Cold,
+    WarmReplay,
+}
+
+impl ComparisonCacheMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::WarmReplay => "warm_replay",
+        }
+    }
+}
+
 fn default_rate_one() -> f64 {
     1.0
 }
@@ -764,6 +828,7 @@ fn default_rate_one() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimpleMethodSummary {
     pub method: SimpleMethod,
+    pub cache_mode: ComparisonCacheMode,
     pub runs: usize,
     pub mean_j_proxy_v2: f64,
     pub std_j_proxy_v2: f64,
@@ -771,6 +836,10 @@ pub struct SimpleMethodSummary {
     pub mean_planning_ms: f64,
     pub mean_wall_ms: f64,
     pub mean_renders: f64,
+    pub mean_renderer_invocations: f64,
+    pub mean_rendered_audio_seconds: f64,
+    pub mean_renderer_wall_ms: f64,
+    pub mean_thread_cpu_ms: Option<f64>,
     pub mean_beat_phase_ms: f64,
     pub mean_low_clash_secs: f64,
     pub beat_synced_rate: f64,
@@ -780,6 +849,7 @@ pub struct SimpleMethodSummary {
 pub struct SimpleComparisonReport {
     pub budget_b: usize,
     pub seeds: Vec<u64>,
+    pub cache_mode: ComparisonCacheMode,
     pub mean_compact_space_n: f64,
     pub method_summaries: Vec<SimpleMethodSummary>,
     pub blind_clips: Vec<SimpleArmClip>,
@@ -788,12 +858,25 @@ pub struct SimpleComparisonReport {
 #[derive(Serialize)]
 struct SimpleRunRecord {
     budget_b: usize,
+    compute_budget_ms: Option<f64>,
+    compute_cap_hit: bool,
+    split: String,
     analysis_version: &'static str,
     renderer_version: &'static str,
     fitness_version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuity_objective_weights: Option<[f64; 5]>,
+    cache_mode: ComparisonCacheMode,
     cache_hit_rate: f64,
+    cache_hits: usize,
+    render_attempts: usize,
+    rendered_audio_seconds: f64,
+    renderer_wall_ms: f64,
+    thread_cpu_ms: Option<f64>,
+    warmup_render_attempts: usize,
+    warmup_rendered_audio_seconds: f64,
+    warmup_renderer_wall_ms: f64,
+    warmup_thread_cpu_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuity_costs: Option<[f64; 4]>,
     #[serde(flatten)]
@@ -817,6 +900,7 @@ fn aligned_clip(
         .context("insufficient post-fade audio")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_simple_comparison(
     pairs: &[PreparedPairSources],
     config: &AutoMixConfig,
@@ -824,6 +908,9 @@ pub fn run_simple_comparison(
     seeds: &[u64],
     mode: CompactFitnessMode,
     nkd_student: &NkdStudentModel,
+    cache_mode: ComparisonCacheMode,
+    compute_budget_ms: Option<f64>,
+    split_by_pair: &BTreeMap<String, String>,
     min_window_secs: f64,
     out_dir: &Path,
 ) -> Result<SimpleComparisonReport> {
@@ -849,58 +936,112 @@ pub fn run_simple_comparison(
     };
 
     let per_pair: Vec<(usize, Vec<SimpleRunRecord>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = pairs
-            .iter()
-            .map(|pair| {
-                scope.spawn(move || {
+        let handles: Vec<_> =
+            pairs
+                .iter()
+                .map(|pair| {
+                    scope.spawn(move || {
                     let ctx =
                         PairPlanningContext::build(config, &pair.analysis_a, &pair.analysis_b);
+                    let pair_split = split_by_pair
+                        .get(&pair.pair_id)
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".to_string());
                     let (compact_space, build_ms) = build_compact_space(&ctx);
                     let compact_n = compact_space.len();
-                    let mut cache = RenderCache::default();
                     let mut runs = Vec::new();
-                    let mut record = |method, seed| {
-                        let (hits, misses) = (cache.hits, cache.misses);
-                        let run = run_simple_method(
-                            method,
-                            pair,
-                            &ctx,
-                            &compact_space,
-                            build_ms,
-                            budget_b,
-                            seed,
-                            mode,
-                            &weights_v2,
-                            &weights_v3,
-                            &weights_v4,
-                            &weights_v5,
-                            &weights_v6,
-                            nkd_student,
-                            policy,
-                            &mut cache,
+                    let run_once = |method, seed, cache: &mut RenderCache| {
+                        let cpu_start =
+                            crate::patchouli::resources::current_thread_cpu_time_seconds();
+                        let run = run_simple_method_with_compute_cap(
+                            method, pair, &ctx, &compact_space, build_ms, budget_b, seed, mode,
+                            &weights_v2, &weights_v3, &weights_v4, &weights_v5, &weights_v6,
+                            nkd_student, policy, cache, compute_budget_ms,
                         );
-                        let hits = cache.hits - hits;
-                        let requests = hits + (cache.misses - misses);
-                        runs.push(SimpleRunRecord {
-                            budget_b,
-                            analysis_version: ANALYSIS_VERSION,
-                            renderer_version: RENDERER_VERSION,
-                            fitness_version,
-                            continuity_objective_weights: (mode == CompactFitnessMode::UuzV7)
-                                .then_some(nkd_student.objective_weights),
-                            cache_hit_rate: hits as f64 / requests.max(1) as f64,
-                            continuity_costs: (mode == CompactFitnessMode::UuzV7).then(|| {
-                                crate::alice::continuity::continuity_features(
-                                    &run.best.plan,
-                                    ctx.outgoing,
-                                    ctx.incoming,
-                                )
-                            }),
-                            run,
-                        });
+                        let cpu_ms = cpu_start
+                            .zip(crate::patchouli::resources::current_thread_cpu_time_seconds())
+                            .map(|(start, end)| (end - start) * 1000.0);
+                        (run, cpu_ms)
+                    };
+                    let mut record =
+                        |method,
+                         seed,
+                         cache: &mut RenderCache,
+                         record_cache_mode: ComparisonCacheMode,
+                         warmup: (usize, f64, f64, Option<f64>)| {
+                            let (hits_before, calls_before, audio_before, render_wall_before) = (
+                                cache.hits,
+                                cache.renderer_invocations,
+                                cache.rendered_audio_seconds,
+                                cache.renderer_wall_ms,
+                            );
+                            let (run, thread_cpu_ms) = run_once(method, seed, cache);
+                            let cache_hits = cache.hits - hits_before;
+                            let render_attempts = cache.renderer_invocations - calls_before;
+                            let requests = cache_hits + render_attempts;
+                            runs.push(SimpleRunRecord {
+                                budget_b,
+                                compute_budget_ms,
+                                compute_cap_hit: compute_budget_ms
+                                    .is_some_and(|cap| thread_cpu_ms.is_some_and(|ms| ms >= cap)),
+                                split: pair_split.clone(),
+                                analysis_version: ANALYSIS_VERSION,
+                                renderer_version: RENDERER_VERSION,
+                                fitness_version,
+                                continuity_objective_weights: (mode == CompactFitnessMode::UuzV7)
+                                    .then_some(nkd_student.objective_weights),
+                                cache_mode: record_cache_mode,
+                                cache_hit_rate: cache_hits as f64 / requests.max(1) as f64,
+                                cache_hits,
+                                render_attempts,
+                                rendered_audio_seconds: cache.rendered_audio_seconds - audio_before,
+                                renderer_wall_ms: cache.renderer_wall_ms - render_wall_before,
+                                thread_cpu_ms,
+                                warmup_render_attempts: warmup.0,
+                                warmup_rendered_audio_seconds: warmup.1,
+                                warmup_renderer_wall_ms: warmup.2,
+                                warmup_thread_cpu_ms: warmup.3,
+                                continuity_costs: (mode == CompactFitnessMode::UuzV7).then(|| {
+                                    crate::alice::continuity::continuity_features(
+                                        &run.best.plan,
+                                        ctx.outgoing,
+                                        ctx.incoming,
+                                    )
+                                }),
+                                run,
+                            });
+                        };
+
+                    let mut run_method = |method, seed| {
+                        let mut cache = RenderCache::default();
+                        if cache_mode == ComparisonCacheMode::Cold {
+                            record(
+                                method,
+                                seed,
+                                &mut cache,
+                                ComparisonCacheMode::Cold,
+                                (0, 0.0, 0.0, None),
+                            );
+                        } else {
+                            let (warmup, warmup_cpu_ms) = run_once(method, seed, &mut cache);
+                            let warmup_stats = (
+                                cache.renderer_invocations,
+                                cache.rendered_audio_seconds,
+                                cache.renderer_wall_ms,
+                                warmup_cpu_ms,
+                            );
+                            drop(warmup);
+                            record(
+                                method,
+                                seed,
+                                &mut cache,
+                                ComparisonCacheMode::WarmReplay,
+                                warmup_stats,
+                            );
+                        }
                     };
 
-                    // Tier 1 (0-search deterministic, ~1 ms, 1 render) + deterministic TwoStageTopK:
+                    // Tier 1 deterministic baselines and TwoStageTopK.
                     for det in [
                         SimpleMethod::TimeCrossfade,
                         SimpleMethod::CurrentPlanner,
@@ -909,7 +1050,7 @@ pub fn run_simple_comparison(
                         SimpleMethod::MeloXGrid,
                         SimpleMethod::TwoStageTopK,
                     ] {
-                        record(det, seeds[0]);
+                        run_method(det, seeds[0]);
                     }
 
                     // Tier 2 stochastic search under identical small budget B:
@@ -921,14 +1062,14 @@ pub fn run_simple_comparison(
                         SimpleMethod::UuzNkdHeo,
                     ] {
                         for &seed in seeds {
-                            record(stoch, seed);
+                            run_method(stoch, seed);
                         }
                     }
 
                     (compact_n, runs)
                 })
-            })
-            .collect();
+                })
+                .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
@@ -940,7 +1081,7 @@ pub fn run_simple_comparison(
     for record in per_pair.into_iter().flat_map(|(_, r)| r) {
         serde_json::to_writer(&mut writer, &record)?;
         writeln!(writer)?;
-        all_runs.push(record.run);
+        all_runs.push(record);
     }
     writer.flush()?;
 
@@ -960,45 +1101,66 @@ pub fn run_simple_comparison(
 
     let mut method_summaries = Vec::new();
     for m in methods_order {
-        let matching: Vec<&CompactRunResult> = all_runs.iter().filter(|r| r.method == m).collect();
+        let matching: Vec<&SimpleRunRecord> =
+            all_runs.iter().filter(|r| r.run.method == m).collect();
         if matching.is_empty() {
             continue;
         }
         let n = matching.len() as f64;
-        let mean_j = matching.iter().map(|r| r.best.j_proxy_v2).sum::<f64>() / n;
+        let mean_j = matching.iter().map(|r| r.run.best.j_proxy_v2).sum::<f64>() / n;
         let var_j = matching
             .iter()
-            .map(|r| (r.best.j_proxy_v2 - mean_j).powi(2))
+            .map(|r| (r.run.best.j_proxy_v2 - mean_j).powi(2))
             .sum::<f64>()
             / n;
         method_summaries.push(SimpleMethodSummary {
             method: m,
+            cache_mode,
             runs: matching.len(),
             mean_j_proxy_v2: mean_j,
             std_j_proxy_v2: var_j.sqrt(),
             mean_pair_score: matching
                 .iter()
-                .map(|r| r.best.pair_score_total)
+                .map(|r| r.run.best.pair_score_total)
                 .sum::<f64>()
                 / n,
-            mean_planning_ms: matching.iter().map(|r| r.planning_ms).sum::<f64>() / n,
-            mean_wall_ms: matching.iter().map(|r| r.total_wall_ms).sum::<f64>() / n,
+            mean_planning_ms: matching.iter().map(|r| r.run.planning_ms).sum::<f64>() / n,
+            mean_wall_ms: matching.iter().map(|r| r.run.total_wall_ms).sum::<f64>() / n,
             mean_renders: matching
                 .iter()
-                .map(|r| r.unique_rendered as f64)
+                .map(|r| r.run.unique_rendered as f64)
                 .sum::<f64>()
                 / n,
+            mean_renderer_invocations: matching
+                .iter()
+                .map(|r| r.render_attempts as f64)
+                .sum::<f64>()
+                / n,
+            mean_rendered_audio_seconds: matching
+                .iter()
+                .map(|r| r.rendered_audio_seconds)
+                .sum::<f64>()
+                / n,
+            mean_renderer_wall_ms: matching.iter().map(|r| r.renderer_wall_ms).sum::<f64>() / n,
+            mean_thread_cpu_ms: matching
+                .iter()
+                .filter_map(|r| r.thread_cpu_ms)
+                .reduce(|a, b| a + b)
+                .map(|sum| sum / n),
             mean_beat_phase_ms: matching
                 .iter()
-                .map(|r| r.best.metrics.beat_phase_error_rms_ms)
+                .map(|r| r.run.best.metrics.beat_phase_error_rms_ms)
                 .sum::<f64>()
                 / n,
             mean_low_clash_secs: matching
                 .iter()
-                .map(|r| f64::from(r.best.metrics.low_clash_secs))
+                .map(|r| f64::from(r.run.best.metrics.low_clash_secs))
                 .sum::<f64>()
                 / n,
-            beat_synced_rate: matching.iter().filter(|r| r.best.plan.beat_synced).count() as f64
+            beat_synced_rate: matching
+                .iter()
+                .filter(|r| r.run.best.plan.beat_synced)
+                .count() as f64
                 / n,
         });
     }
@@ -1015,7 +1177,8 @@ pub fn run_simple_comparison(
         for m in methods_order {
             let mut matching: Vec<&CompactRunResult> = all_runs
                 .iter()
-                .filter(|r| r.pair_id == pair.pair_id && r.method == m)
+                .filter(|r| r.run.pair_id == pair.pair_id && r.run.method == m)
+                .map(|r| &r.run)
                 .collect();
             if matching.is_empty() {
                 continue;
@@ -1136,6 +1299,7 @@ pub fn run_simple_comparison(
     let report = SimpleComparisonReport {
         budget_b,
         seeds: seeds.to_vec(),
+        cache_mode,
         mean_compact_space_n,
         method_summaries,
         blind_clips,
@@ -1968,7 +2132,14 @@ pub fn run_compact_ga_ablation(
 
 #[cfg(test)]
 mod tests {
-    use super::aligned_clip;
+    use super::{aligned_clip, median_index_by_score};
+
+    #[test]
+    fn blind_export_uses_median_seed_rank_instead_of_the_best_seed() {
+        let scores = [0.1, 0.8, 0.2, 0.7, 0.4, 0.3, 0.6, 0.5, 0.9, 0.0];
+        let selected = median_index_by_score(&scores, |score| *score).unwrap();
+        assert_eq!(scores[selected], 0.5);
+    }
 
     #[test]
     fn common_window_aligns_fade_onsets_and_preserves_stereo_levels() {

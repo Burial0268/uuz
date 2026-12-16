@@ -27,7 +27,9 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
+import shutil
 import subprocess
 import tempfile
 import time
@@ -613,6 +615,50 @@ def run_uuz_analyze(uuz_bin: Path, audio_path: Path, cache_dir: Optional[Path]) 
     return json.loads(proc.stdout)
 
 
+def _is_usable_uuz_binary(path: Path) -> bool:
+    return path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
+
+
+def resolve_uuz_binary(
+    explicit_path: Optional[Path] = None, project_root: Optional[Path] = None
+) -> Path:
+    """Resolve an explicit override or find the workspace's built uuz executable."""
+    if explicit_path is not None:
+        requested = Path(explicit_path).expanduser()
+        if _is_usable_uuz_binary(requested):
+            return requested.resolve()
+
+        path_lookup = shutil.which(str(explicit_path))
+        if path_lookup:
+            return Path(path_lookup).resolve()
+
+        raise SystemExit(
+            f"--uuz-bin does not name an executable file or a command on PATH: {explicit_path}"
+        )
+
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[1]
+    executable_names = ("uuz.exe", "uuz") if os.name == "nt" else ("uuz",)
+    candidates = [
+        root / "target" / build / name
+        for build in ("release", "debug")
+        for name in executable_names
+    ]
+    for candidate in candidates:
+        if _is_usable_uuz_binary(candidate):
+            return candidate.resolve()
+
+    path_lookup = shutil.which("uuz")
+    if path_lookup:
+        return Path(path_lookup).resolve()
+
+    searched = ", ".join(str(path) for path in candidates)
+    raise SystemExit(
+        "Could not locate the uuz executable. Searched workspace build paths "
+        f"({searched}) and PATH. Build it with `cargo build --release -p uuz` "
+        "or pass `--uuz-bin <path>`."
+    )
+
+
 def resample_series_to_windows(
     series: List[float], src_win_s: float, n_dst: int, dst_win_s: float
 ) -> np.ndarray:
@@ -679,6 +725,7 @@ def evaluate_vocal_predictions_against_gt(
 
 
 def cmd_audit_vocals(args: argparse.Namespace) -> None:
+    uuz_bin = resolve_uuz_binary(args.uuz_bin)
     tracks = discover_musdb_tracks(args.musdb_root, args.split)
     if not tracks:
         raise SystemExit(
@@ -714,7 +761,7 @@ def cmd_audit_vocals(args: argparse.Namespace) -> None:
     for tdir in tracks:
         mix_path = tdir / "mixture.wav"
         voc_path = tdir / "vocals.wav"
-        analysis = run_uuz_analyze(args.uuz_bin, mix_path, args.cache_dir)
+        analysis = run_uuz_analyze(uuz_bin, mix_path, args.cache_dir)
         mix_stereo, sr_m, _ = load_wav_stereo(mix_path)
         voc_stereo, sr_v, _ = load_wav_stereo(voc_path)
         if sr_m != sr_v:
@@ -1134,7 +1181,12 @@ def main() -> None:
     p_voc = sub.add_parser("audit-vocals", help="Zero-shot MUSDB18-HQ 0 MB vocal/lead ROC-AUC audit")
     p_voc.add_argument("--musdb-root", type=Path, required=True, help="Path to MUSDB18-HQ root")
     p_voc.add_argument("--split", choices=["test", "train", "all"], default="test")
-    p_voc.add_argument("--uuz-bin", type=Path, default=Path("target/release/uuz.exe"))
+    p_voc.add_argument(
+        "--uuz-bin",
+        type=Path,
+        default=None,
+        help="Override the uuz executable (default searches this workspace, then PATH)",
+    )
     p_voc.add_argument("--cache-dir", type=Path, default=None)
     p_voc.add_argument("--max-tracks", type=int, default=0)
     p_voc.add_argument("--out", type=Path, default=None)

@@ -35,6 +35,9 @@ pub struct RenderCache {
     entries: HashMap<RenderCacheKey, CachedRenderEntry>,
     pub hits: usize,
     pub misses: usize,
+    pub renderer_invocations: usize,
+    pub rendered_audio_seconds: f64,
+    pub renderer_wall_ms: f64,
 }
 
 impl RenderCache {
@@ -70,6 +73,12 @@ impl RenderCache {
         } else {
             self.hits as f64 / total as f64
         }
+    }
+
+    pub fn record_render(&mut self, rendered_frames: usize, sample_rate: u32, wall_ms: f64) {
+        self.renderer_invocations += 1;
+        self.rendered_audio_seconds += rendered_frames as f64 / f64::from(sample_rate);
+        self.renderer_wall_ms += wall_ms;
     }
 }
 

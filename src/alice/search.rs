@@ -137,6 +137,9 @@ pub struct SearchRunReport {
     pub unique_rendered: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
+    pub rendered_audio_seconds: f64,
+    pub renderer_wall_ms: f64,
+    pub thread_cpu_ms: Option<f64>,
     pub wall_ms: f64,
     pub early_stopped: bool,
     pub remaining_budget: usize,
@@ -366,6 +369,9 @@ impl<'a> BudgetedEvaluator<'a> {
             unique_rendered,
             cache_hits: self.cache_hits,
             cache_misses: self.cache_misses,
+            rendered_audio_seconds: 0.0,
+            renderer_wall_ms: 0.0,
+            thread_cpu_ms: None,
             wall_ms,
             early_stopped,
             remaining_budget: self.budget_b.saturating_sub(unique_rendered),
@@ -392,6 +398,9 @@ pub fn run_search_method(
     cache: &mut RenderCache,
 ) -> SearchRunReport {
     let start = Instant::now();
+    let cpu_start = crate::patchouli::resources::current_thread_cpu_time_seconds();
+    let (audio_seconds_start, renderer_wall_start) =
+        (cache.rendered_audio_seconds, cache.renderer_wall_ms);
     let feasible_unique_n = feasible_map.len();
     let mut eval =
         BudgetedEvaluator::new(sources, sources.format, policy, weights, cache, budget_b);
@@ -448,7 +457,13 @@ pub fn run_search_method(
     }
 
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
-    eval.finish(method, seed, feasible_unique_n, wall_ms, early_stopped, 5)
+    let mut report = eval.finish(method, seed, feasible_unique_n, wall_ms, early_stopped, 5);
+    report.rendered_audio_seconds = cache.rendered_audio_seconds - audio_seconds_start;
+    report.renderer_wall_ms = cache.renderer_wall_ms - renderer_wall_start;
+    report.thread_cpu_ms = cpu_start
+        .zip(crate::patchouli::resources::current_thread_cpu_time_seconds())
+        .map(|(start, end)| (end - start) * 1000.0);
+    report
 }
 
 // ─── Stratified Valid Sampling & Domain-Aware Operators ──────────────

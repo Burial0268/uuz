@@ -61,12 +61,19 @@ class DistillationTests(unittest.TestCase):
         args = ["--dataset", str(self.source), "--out", str(self.output)]
         if report:
             args += ["--cv-report", str(self.report)]
-        if pairs is not None:
-            path = self.source.with_name("manifest.json")
-            path.write_text(json.dumps({"pairs": [
-                dict(pair_id=pid, split=split, artist_family=family) for pid, split, family in pairs
-            ]}), encoding="utf-8")
-            args += ["--manifest", str(path)]
+        if pairs is None:
+            pair_splits = {}
+            for row in rows:
+                pair_splits.setdefault(row["pair_id"], row["split"])
+            pairs = [
+                (pid, split, f"artist_{index}_a__to__artist_{index}_b")
+                for index, (pid, split) in enumerate(sorted(pair_splits.items()))
+            ]
+        path = self.source.with_name("manifest.json")
+        path.write_text(json.dumps({"pairs": [
+            dict(pair_id=pid, split=split, artist_family=family) for pid, split, family in pairs
+        ]}), encoding="utf-8")
+        args += ["--manifest", str(path)]
         with redirect_stdout(io.StringIO()):
             trainer.main(args)
         return json.loads(self.output.read_text(encoding="utf-8"))
@@ -104,11 +111,16 @@ class DistillationTests(unittest.TestCase):
     def test_v7_default_output_keeps_existing_v6_model(self):
         rows = continuity_rows("A") + continuity_rows("B")
         self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        manifest = self.source.with_name("manifest.json")
+        manifest.write_text(json.dumps({"pairs": [
+            dict(pair_id=pid, split="tuning", artist_family=f"{pid}_a__to__{pid}_b")
+            for pid in ("A", "B")
+        ]}), encoding="utf-8")
         with chdir(self.source.parent), redirect_stdout(io.StringIO()):
             existing = Path("models/uuz_nkd_student.json")
             existing.parent.mkdir()
             existing.write_bytes(b"v6")
-            trainer.main(["--dataset", str(self.source)])
+            trainer.main(["--dataset", str(self.source), "--manifest", str(manifest)])
             self.assertTrue(Path("models/uuz_nkd_student_v7.json").is_file())
             self.assertEqual(existing.read_bytes(), b"v6")
 
@@ -146,16 +158,19 @@ class DistillationTests(unittest.TestCase):
             value = row["features"][20]
             row["features"][20] = 0.0
             row["features"][idx] = value
-            row["teacher_j_uuz"] = 0.3 + (0.12 if idx == 20 else 0.10) * value
+            row["teacher_j_uuz"] = float(
+                trainer.V7_BASE_WEIGHTS[0] * 0.3
+                + trainer.V7_BASE_WEIGHTS[idx - len(trainer.FEATURE_NAMES) + 1] * value
+            )
         model = self.train(rows, report=True)
         report = json.loads(self.report.read_text(encoding="utf-8"))
         self.assertEqual(model["training_strategy"], "additive_ridge")
         self.assertEqual(report["selected"], report["additive_ridge"])
         self.assertEqual(model["trees"], [])
-        self.assertEqual(model["linear_weights"][20:], [0.12, 0.10, 0.10, 0.08])
+        self.assertEqual(model["linear_weights"][20:], trainer.V7_BASE_WEIGHTS[1:].tolist())
         self.assertEqual(model["feature_mean"][20:], [0.0] * 4)
         self.assertEqual(model["feature_std"][20:], [1.0] * 4)
-        self.assertAlmostEqual(model["linear_bias"], 0.3)
+        self.assertAlmostEqual(model["linear_bias"], trainer.V7_BASE_WEIGHTS[0] * 0.3)
         self.assertAlmostEqual(report["selected"]["rmse"], 0.0)
 
     def test_weight_profile_reconstructs_j6_and_keeps_analytical_terms_exact(self):
@@ -163,13 +178,21 @@ class DistillationTests(unittest.TestCase):
         rows = continuity_rows("A") + continuity_rows("B")
         for row in rows:
             intro = row["features"][20]
-            row["teacher_j_uuz"] = 0.60 * 0.3 + 0.12 * intro
+            row["objective_weights"] = trainer.V7_BASE_WEIGHTS.tolist()
+            row["teacher_j_uuz"] = float(
+                trainer.V7_BASE_WEIGHTS[0] * 0.3 + trainer.V7_BASE_WEIGHTS[1] * intro
+            )
         self.source.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
         args = [
             "--dataset", str(self.source), "--out", str(self.output),
             "--cv-report", str(self.report),
+            "--manifest", str(self.source.with_name("manifest.json")),
             "--objective-weights", ",".join(map(str, weights)),
         ]
+        Path(args[args.index("--manifest") + 1]).write_text(json.dumps({"pairs": [
+            dict(pair_id=pid, split="tuning", artist_family=f"{pid}_a__to__{pid}_b")
+            for pid in ("A", "B")
+        ]}), encoding="utf-8")
         with redirect_stdout(io.StringIO()):
             trainer.main(args)
         model = json.loads(self.output.read_text(encoding="utf-8"))
@@ -232,6 +255,22 @@ class DistillationTests(unittest.TestCase):
     def test_holdout_does_not_change_exported_student(self):
         expected = self.train(self.rows)
         self.assertEqual(self.train(self.rows + pair_rows("C", 1000, "holdout")), expected)
+
+    def test_ranking_report_includes_error_tau_and_top_k_recall(self):
+        rows = pair_rows("A", 0.0)
+        metrics = trainer.eval_per_pair_metrics(
+            rows, np.array([0.0, 0.1, 0.2]), np.array([0.0, 0.1, 0.2])
+        )
+        self.assertAlmostEqual(metrics["mae"], 0.0)
+        self.assertAlmostEqual(metrics["mean_pair_kendall_tau_b"], 1.0)
+        self.assertAlmostEqual(metrics["mean_top4_recall"], 1.0)
+        self.assertAlmostEqual(metrics["mean_top8_recall"], 1.0)
+        self.assertEqual(metrics["per_pair"]["A"]["top4_recall"], 1.0)
+
+    def test_cli_requires_an_artist_disjoint_manifest(self):
+        self.source.write_text("", encoding="utf-8")
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            trainer.main(["--dataset", str(self.source), "--out", str(self.output)])
 
     def test_legacy_rows_work_but_mixed_versions_fail(self):
         legacy = [dict(row) for row in self.rows]

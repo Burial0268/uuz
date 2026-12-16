@@ -54,7 +54,12 @@ fn bar_downbeat_times(region: &BeatRegion) -> Vec<f32> {
     if region.beats.len() < 8 {
         return Vec::new();
     }
-    let start = usize::from(region.downbeat.unwrap_or(0)).min(region.beats.len() - 1);
+    let Some(start) = region.downbeat.map(usize::from) else {
+        return Vec::new();
+    };
+    if start >= region.beats.len() {
+        return Vec::new();
+    }
     region.beats[start..].iter().step_by(4).copied().collect()
 }
 
@@ -194,6 +199,48 @@ pub fn analyze_bar_structure(
 mod tests {
     use super::*;
     use crate::satori::foreground::FOREGROUND_WINDOW_SECS;
+
+    #[test]
+    fn bar_structure_does_not_guess_when_downbeat_is_unknown() {
+        let region = BeatRegion {
+            beats: (0..32).map(|i| i as f32 * 0.5).collect(),
+            phase: 0.0,
+            period: 0.5,
+            stability: 0.98,
+            coverage: 16.0,
+            confidence: 0.95,
+            meter_confidence: 0.0,
+            downbeat: None,
+        };
+        let fg = ForegroundAnalysis {
+            window_duration: FOREGROUND_WINDOW_SECS,
+            is_stereo: false,
+            lead_salience: Vec::new(),
+            vocal_likelihood: Vec::new(),
+            percussive_ratio: Vec::new(),
+            harmonic_ratio: Vec::new(),
+            stereo_width: Vec::new(),
+            bass_ratio: Vec::new(),
+        };
+        let energy = EnergyAnalysis {
+            energy_per_second: Vec::new(),
+            outro_start_offset: 0.0,
+            intro_end_offset: 0.0,
+            average_energy: 0.0,
+            trailing_silence: 0.0,
+            is_fade_out: false,
+        };
+
+        let (bars, cues) = analyze_region_bars(&region, &fg, &energy);
+        assert!(bars.is_empty());
+        assert!(cues.is_empty());
+
+        let mut invalid_downbeat = region;
+        invalid_downbeat.downbeat = Some(invalid_downbeat.beats.len() as u8);
+        let (bars, cues) = analyze_region_bars(&invalid_downbeat, &fg, &energy);
+        assert!(bars.is_empty());
+        assert!(cues.is_empty());
+    }
 
     #[test]
     fn bar_structure_detects_orchestration_step_at_exact_bar_boundary() {

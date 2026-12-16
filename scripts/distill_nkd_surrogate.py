@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import math
+import subprocess
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
@@ -57,7 +58,7 @@ SCHEMAS = {
 }
 PAIR_SCORE_INDEX = FEATURE_NAMES.index("pair_score_total")
 # Frozen with continuity_objective in src/alice/fitness.rs. Only safe rows enter fitting.
-V7_BASE_WEIGHTS = np.array([0.60, 0.12, 0.10, 0.10, 0.08], dtype=np.float64)
+V7_BASE_WEIGHTS = np.array([0.75, 0.08, 0.06, 0.07, 0.04], dtype=np.float64)
 
 
 def average_ranks(values: np.ndarray) -> np.ndarray:
@@ -78,6 +79,23 @@ def spearman(xs, ys) -> float:
     ry -= ry.mean()
     denom = math.sqrt(float(np.sum(rx * rx) * np.sum(ry * ry)))
     return float(np.sum(rx * ry) / denom) if denom > 0 else 0.0
+
+
+def kendall_tau_b(xs, ys) -> float:
+    """Kendall tau-b with ties, for within-pair candidate rankings."""
+    xs = np.asarray(xs, dtype=np.float64)
+    ys = np.asarray(ys, dtype=np.float64)
+    concordant = discordant = ties_x = ties_y = 0
+    for i in range(len(xs)):
+        dx = np.sign(xs[i + 1:] - xs[i])
+        dy = np.sign(ys[i + 1:] - ys[i])
+        concordant += int(np.count_nonzero((dx * dy) > 0))
+        discordant += int(np.count_nonzero((dx * dy) < 0))
+        ties_x += int(np.count_nonzero((dx == 0) & (dy != 0)))
+        ties_y += int(np.count_nonzero((dy == 0) & (dx != 0)))
+    denom = math.sqrt((concordant + discordant + ties_x) *
+                      (concordant + discordant + ties_y))
+    return (concordant - discordant) / denom if denom else 0.0
 
 
 def fit_ridge(X: np.ndarray, y: np.ndarray, alpha: float = 12.0):
@@ -219,20 +237,32 @@ def eval_per_pair_metrics(rows: list, preds: np.ndarray, y: np.ndarray):
         y_arr = [b for _, b in items]
         true_best = min(y_arr)
         by_pred = sorted(items, key=lambda t: t[0])
-        per_pair[pid] = {
+        n = len(items)
+        pair_metrics = {
             "rows": len(items),
             "spearman": spearman(p_arr, y_arr),
-            "top4_regret": min(b for _, b in by_pred[:4]) - true_best,
-            "top8_regret": min(b for _, b in by_pred[:8]) - true_best,
+            "kendall_tau_b": kendall_tau_b(p_arr, y_arr),
+            "mae": float(np.mean(np.abs(np.asarray(p_arr) - np.asarray(y_arr)))),
         }
+        for k in (4, 8):
+            selected = by_pred[:min(k, n)]
+            true_top = set(sorted(range(n), key=lambda i: (y_arr[i], i))[:min(k, n)])
+            pred_top = set(sorted(range(n), key=lambda i: (p_arr[i], i))[:min(k, n)])
+            pair_metrics[f"top{k}_regret"] = min(b for _, b in selected) - true_best
+            pair_metrics[f"top{k}_recall"] = len(true_top & pred_top) / max(1, len(true_top))
+        per_pair[pid] = pair_metrics
     top4 = [p["top4_regret"] for p in per_pair.values()]
     return {
         "global_spearman": spearman(preds, y),
         "mean_pair_spearman": float(np.mean([p["spearman"] for p in per_pair.values()])),
+        "mean_pair_kendall_tau_b": float(np.mean([p["kendall_tau_b"] for p in per_pair.values()])),
+        "mae": float(np.mean(np.abs(preds - y))),
         "rmse": float(np.sqrt(np.mean((preds - y) ** 2))),
         "mean_top4_regret": float(np.mean(top4)),
+        "mean_top4_recall": float(np.mean([p["top4_recall"] for p in per_pair.values()])),
         "p90_top4_regret": float(np.percentile(top4, 90)),
         "mean_top8_regret": float(np.mean([p["top8_regret"] for p in per_pair.values()])),
+        "mean_top8_recall": float(np.mean([p["top8_recall"] for p in per_pair.values()])),
         "per_pair": per_pair,
     }
 
@@ -302,10 +332,10 @@ def load_dataset(path: Path, manifest=None):
             pair_id, split = row["pair_id"], row["split"]
             if not pair_id or split not in ("tuning", "holdout"):
                 raise ValueError(f"invalid pair ID or split on line {line_no}")
-            if manifest is not None and (pair_id not in manifest or split != manifest[pair_id][0]):
-                raise ValueError(f"pair ID or split disagrees with manifest on line {line_no}")
             if pair_splits.setdefault(pair_id, split) != split:
                 raise ValueError(f"pair ID {pair_id!r} occurs in both tuning and holdout")
+            if manifest is not None and (pair_id not in manifest or split != manifest[pair_id][0]):
+                raise ValueError(f"pair ID or split disagrees with manifest on line {line_no}")
             versions.add(row.get("analysis_version"))
             # Versionless datasets predate continuity features and always use v6.
             fitness = row.get("fitness_version", V6)
@@ -388,16 +418,29 @@ def fit_additive_ridge(rows, X, rendered, objective_weights):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", type=Path, required=True, help="Path to nkd_dataset.jsonl")
-    ap.add_argument("--manifest", type=Path, help="Group tuning folds by connected artist credits")
+    ap.add_argument(
+        "--manifest", type=Path, required=True,
+        help="Required artist-disjoint source manifest for tuning folds and holdout evaluation",
+    )
     ap.add_argument("--out", type=Path, help="Defaults to models/uuz_nkd_student[_v7].json by fitness")
     ap.add_argument("--cv-report", type=Path, help="Write tuning-only per-pair CV diagnostics as JSON")
+    ap.add_argument("--holdout-report", type=Path, help="Write frozen-model holdout metrics and per-pair results as JSON")
+    ap.add_argument("--provenance", type=Path, help="Write manifest, source, trainer, and model hashes as JSON")
     ap.add_argument(
         "--objective-weights",
         help="v7 weights [J6,intro,outro,phrase,energy] as comma-separated values",
     )
     args = ap.parse_args(argv)
-    manifest = load_manifest(args.manifest) if args.manifest else None
+    manifest = load_manifest(args.manifest)
     tune_rows, hold_rows, metadata = load_dataset(args.dataset, manifest)
+    manifest_sha256 = hashlib.sha256(args.manifest.read_bytes()).hexdigest()
+    trainer_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    try:
+        source_revision = subprocess.run(
+            ["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        source_revision = None
     fitness = metadata.get("fitness_version", V6)
     names = SCHEMAS[fitness]
     source_objective_weights = np.asarray(
@@ -422,7 +465,14 @@ def main(argv=None):
             ap.error("v7 objective weights must be five finite nonnegative values summing to one")
     if args.out is None:
         args.out = Path("models/uuz_nkd_student_v7.json" if fitness == V7 else "models/uuz_nkd_student.json")
-    paths = [p.resolve() for p in (args.dataset, args.manifest, args.out, args.cv_report) if p is not None]
+    if args.holdout_report is None:
+        args.holdout_report = args.out.with_suffix(".holdout.json")
+    if args.provenance is None:
+        args.provenance = args.out.with_suffix(".provenance.json")
+    paths = [p.resolve() for p in (
+        args.dataset, args.manifest, args.out, args.cv_report,
+        args.holdout_report, args.provenance,
+    ) if p is not None]
     if len(set(paths)) != len(paths):
         ap.error("dataset, manifest, student and CV report require distinct paths")
 
@@ -523,6 +573,7 @@ def main(argv=None):
     if args.cv_report:
         report = {
             **metadata,
+            "trainer_sha256": trainer_sha256,
             "fitness_version": fitness,
             "feature_names": names,
             "split": "tuning",
@@ -572,38 +623,76 @@ def main(argv=None):
     args.out.write_text(text, encoding="utf-8")
     print(f"\nExported pure-arithmetic NKD Student ({len(text)/1024:.1f} KB, 0 neural weights) to: {args.out}")
 
+    holdout_results = {}
     if not hold_rows:
         print("No safe holdout rows supplied. Skipped holdout evaluation.")
-        return
+        holdout_results = {"status": "no_safe_holdout_rows", "metrics": {}}
+    else:
+        X_ho = np.array([r["features"] for r in hold_rows], dtype=np.float64)
+        y_ho = np.array([r["teacher_j_uuz"] for r in hold_rows], dtype=np.float64)
+        if fitness == V7:
+            ho_j6 = (
+                y_ho - X_ho[:, len(FEATURE_NAMES):] @ source_objective_weights[1:]
+            ) / source_objective_weights[0]
+            y_ho = (
+                objective_weights[0] * ho_j6
+                + X_ho[:, len(FEATURE_NAMES):] @ objective_weights[1:]
+            )
+        pred_lin_ho = predict_ridge(X_ho, bias, w, mean, std)
+        pred_tree_ho = predict_gbdt(base, lr, trees, X_ho)
+        pred_hyb_ho = best_blend * pred_tree_ho + (1.0 - best_blend) * pred_lin_ho
 
-    X_ho = np.array([r["features"] for r in hold_rows], dtype=np.float64)
-    y_ho = np.array([r["teacher_j_uuz"] for r in hold_rows], dtype=np.float64)
-    if fitness == V7:
-        ho_j6 = (
-            y_ho - X_ho[:, len(FEATURE_NAMES):] @ source_objective_weights[1:]
-        ) / source_objective_weights[0]
-        y_ho = (
-            objective_weights[0] * ho_j6
-            + X_ho[:, len(FEATURE_NAMES):] @ objective_weights[1:]
-        )
-    pred_lin_ho = predict_ridge(X_ho, bias, w, mean, std)
-    pred_tree_ho = predict_gbdt(base, lr, trees, X_ho)
-    pred_hyb_ho = best_blend * pred_tree_ho + (1.0 - best_blend) * pred_lin_ho
+        print("\n=== Holdout Split Teacher-Student Agreement ===")
+        for name, p in [
+            ("Static PairScore (baseline)", X_ho[:, PAIR_SCORE_INDEX]),
+            ("NKD RidgeLinear Student", pred_lin_ho),
+            ("NKD Depth3-GBDT (16 trees)", pred_tree_ho),
+            (f"NKD Selected (blend={best_blend:.2f})", pred_hyb_ho),
+        ]:
+            m = eval_per_pair_metrics(hold_rows, p, y_ho)
+            holdout_results[name] = m
+            print(
+                f"  {name:<30} | pair_rho={m['mean_pair_spearman']:+.3f} "
+                f"| tau_b={m['mean_pair_kendall_tau_b']:+.3f} | MAE={m['mae']:.4f} "
+                f"| top4_recall={m['mean_top4_recall']:.3f} "
+                f"| top4_reg={m['mean_top4_regret']:.4f} "
+                f"| top8_recall={m['mean_top8_recall']:.3f} | RMSE={m['rmse']:.4f}"
+            )
+        holdout_results = {"status": "evaluated_once_after_fit", "metrics": holdout_results}
 
-    print("\n=== Holdout Split Teacher-Student Agreement ===")
-    for name, p in [
-        ("Static PairScore (baseline)", X_ho[:, PAIR_SCORE_INDEX]),
-        ("NKD RidgeLinear Student", pred_lin_ho),
-        ("NKD Depth3-GBDT (16 trees)", pred_tree_ho),
-        (f"NKD Selected (blend={best_blend:.2f})", pred_hyb_ho),
-    ]:
-        m = eval_per_pair_metrics(hold_rows, p, y_ho)
-        print(
-            f"  {name:<30} | pair_rho={m['mean_pair_spearman']:+.3f} "
-            f"| global_rho={m['global_spearman']:+.3f} "
-            f"| top4_reg={m['mean_top4_regret']:.4f} | top8_reg={m['mean_top8_regret']:.4f} "
-            f"| rmse={m['rmse']:.4f}"
-        )
+    holdout_report = {
+        "manifest_sha256": manifest_sha256,
+        "model_sha256": hashlib.sha256(args.out.read_bytes()).hexdigest(),
+        "dataset_sha256_tuning_only": metadata["dataset_sha256"],
+        "fitness_version": fitness,
+        "split": "holdout",
+        "pair_ids": sorted({r["pair_id"] for r in hold_rows}),
+        "row_count": len(hold_rows),
+        **holdout_results,
+    }
+    args.holdout_report.parent.mkdir(parents=True, exist_ok=True)
+    args.holdout_report.write_text(
+        json.dumps(holdout_report, indent=2, allow_nan=False), encoding="utf-8"
+    )
+    provenance = {
+        "manifest_sha256": manifest_sha256,
+        "dataset_sha256_tuning_only": metadata["dataset_sha256"],
+        "trainer_sha256": trainer_sha256,
+        "source_revision": source_revision,
+        "fitness_version": fitness,
+        "train_split": "tuning",
+        "train_pairs": metadata["train_pairs"],
+        "train_rows": metadata["train_rows"],
+        "model_path": str(args.out),
+        "model_sha256": hashlib.sha256(args.out.read_bytes()).hexdigest(),
+        "cv_report_path": str(args.cv_report) if args.cv_report else None,
+        "holdout_report_path": str(args.holdout_report),
+        "holdout_report_sha256": hashlib.sha256(args.holdout_report.read_bytes()).hexdigest(),
+    }
+    args.provenance.parent.mkdir(parents=True, exist_ok=True)
+    args.provenance.write_text(
+        json.dumps(provenance, indent=2, allow_nan=False), encoding="utf-8"
+    )
 
 
 if __name__ == "__main__":

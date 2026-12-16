@@ -19,7 +19,7 @@ pub const FITNESS_V4_VERSION: &str = "dsp_v4_length_invariant";
 pub const FITNESS_V5_VERSION: &str = "dsp_v5_musical";
 pub const FITNESS_V6_VERSION: &str = "uuz_v6_full";
 pub const FITNESS_V7_VERSION: &str = "uuz_v7_continuity";
-pub const V7_BASE_WEIGHTS: [f64; 5] = [0.60, 0.12, 0.10, 0.10, 0.08];
+pub const V7_BASE_WEIGHTS: [f64; 5] = [0.75, 0.08, 0.06, 0.07, 0.04];
 
 /// V7 reuses the rendered v6 objective and adds costs for the music outside
 /// the overlap. Both teacher collection and search must use the same blend.

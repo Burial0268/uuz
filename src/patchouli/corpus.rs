@@ -6,11 +6,13 @@
 //! downbeats, sections, vocal risk windows, multiband energy, and outro classes without bundling any
 //! copyrighted audio.
 
+use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::reimu::renderer::{OutputFormat, PreparedPairSources};
 use crate::reimu::resample::decode_audio_file;
@@ -24,6 +26,10 @@ pub struct PairManifestEntry {
     pub track_a_path: PathBuf,
     pub track_b_path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_a_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_b_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_a_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_b_sha256: Option<String>,
@@ -35,16 +41,198 @@ pub struct CorpusManifest {
     pub pairs: Vec<PairManifestEntry>,
 }
 
+pub fn normalize_artist_identity(value: &str) -> String {
+    value
+        .nfkc()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn normalize_track_identity(value: &str) -> String {
+    normalize_artist_identity(value)
+}
+
+/// Validate the identities and split labels used by research corpus manifests.
+/// Shared artists and declared source hashes must remain within one split.
+pub fn validate_manifest_partition(manifest: &CorpusManifest) -> Result<()> {
+    ensure!(
+        !manifest.version.trim().is_empty(),
+        "manifest version is empty"
+    );
+    ensure!(!manifest.pairs.is_empty(), "manifest has no pairs");
+
+    let mut pair_ids = std::collections::BTreeSet::new();
+    let mut artist_splits = BTreeMap::<String, String>::new();
+    let mut track_splits = BTreeMap::<String, String>::new();
+    let mut hash_splits = BTreeMap::<String, String>::new();
+
+    for pair in &manifest.pairs {
+        ensure!(
+            !pair.pair_id.trim().is_empty(),
+            "manifest has an empty pair ID"
+        );
+        ensure!(
+            pair_ids.insert(pair.pair_id.as_str()),
+            "duplicate pair ID {}",
+            pair.pair_id
+        );
+        ensure!(
+            matches!(pair.split.as_str(), "tuning" | "holdout"),
+            "unknown split '{}' for pair {}",
+            pair.split,
+            pair.pair_id
+        );
+
+        let artists: Vec<String> = pair
+            .artist_family
+            .split("__to__")
+            .map(normalize_artist_identity)
+            .collect();
+        ensure!(
+            artists.len() == 2 && artists.iter().all(|artist| !artist.is_empty()),
+            "invalid artist_family for pair {}",
+            pair.pair_id
+        );
+        ensure!(
+            artists[0] != artists[1],
+            "pair {} uses the same artist on both sides",
+            pair.pair_id
+        );
+        if let (Some(hash_a), Some(hash_b)) = (
+            pair.track_a_sha256.as_deref(),
+            pair.track_b_sha256.as_deref(),
+        ) {
+            ensure!(
+                !hash_a.eq_ignore_ascii_case(hash_b),
+                "pair {} uses identical source files on both sides",
+                pair.pair_id
+            );
+        }
+        for artist in artists {
+            if let Some(previous_split) = artist_splits.get(&artist) {
+                ensure!(
+                    previous_split == &pair.split,
+                    "artist identity crosses tuning and holdout splits"
+                );
+            } else {
+                artist_splits.insert(artist, pair.split.clone());
+            }
+        }
+
+        let track_ids: Vec<String> = [pair.track_a_id.as_deref(), pair.track_b_id.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(normalize_track_identity)
+            .collect();
+        ensure!(
+            track_ids.iter().all(|track_id| !track_id.is_empty()),
+            "empty track identity for pair {}",
+            pair.pair_id
+        );
+        ensure!(
+            track_ids.len() != 2 || track_ids[0] != track_ids[1],
+            "pair {} uses the same track identity on both sides",
+            pair.pair_id
+        );
+        for track_id in track_ids {
+            if let Some(previous_split) = track_splits.get(&track_id) {
+                ensure!(
+                    previous_split == &pair.split,
+                    "track identity crosses tuning and holdout splits"
+                );
+            } else {
+                track_splits.insert(track_id, pair.split.clone());
+            }
+        }
+
+        for digest in [
+            pair.track_a_sha256.as_deref(),
+            pair.track_b_sha256.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ensure!(
+                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "invalid SHA-256 for pair {}",
+                pair.pair_id
+            );
+            let normalized = digest.to_ascii_lowercase();
+            if let Some(previous_split) = hash_splits.get(&normalized) {
+                ensure!(
+                    previous_split == &pair.split,
+                    "source content hash crosses tuning and holdout splits"
+                );
+            } else {
+                hash_splits.insert(normalized, pair.split.clone());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn record_decoded_source_split(
+    decoded_hash_splits: &mut BTreeMap<String, (String, String)>,
+    hash: &str,
+    split: &str,
+    pair_side: String,
+) -> Result<()> {
+    if let Some((previous_split, previous_pair)) = decoded_hash_splits.get(hash) {
+        ensure!(
+            previous_split == split,
+            "decoded source bytes appear in both splits (pairs {} and {})",
+            previous_pair,
+            pair_side
+        );
+    } else {
+        decoded_hash_splits.insert(hash.to_string(), (split.to_string(), pair_side));
+    }
+    Ok(())
+}
+
 pub fn load_manifest_pairs(
     manifest_path: &Path,
     format: OutputFormat,
+    selected_split: &str,
 ) -> Result<Vec<PreparedPairSources>> {
+    ensure!(
+        matches!(selected_split, "all" | "tuning" | "holdout"),
+        "unknown manifest split '{}'",
+        selected_split
+    );
     let text = std::fs::read_to_string(manifest_path)
         .with_context(|| format!("read manifest {}", manifest_path.display()))?;
     let manifest: CorpusManifest = serde_json::from_str(&text)
         .with_context(|| format!("parse manifest {}", manifest_path.display()))?;
-    let mut pairs = Vec::with_capacity(manifest.pairs.len());
-    for chunk in manifest.pairs.chunks(4) {
+    validate_manifest_partition(&manifest)
+        .with_context(|| format!("validate manifest partition {}", manifest_path.display()))?;
+    if selected_split != "all" {
+        ensure!(
+            manifest.pairs.iter().all(|entry| {
+                entry.track_a_id.is_some()
+                    && entry.track_b_id.is_some()
+                    && entry.track_a_sha256.is_some()
+                    && entry.track_b_sha256.is_some()
+            }),
+            "split-filtered loading requires track IDs and decoded source SHA-256 values for every manifest pair"
+        );
+    }
+    let selected_entries: Vec<&PairManifestEntry> = manifest
+        .pairs
+        .iter()
+        .filter(|entry| selected_split == "all" || entry.split == selected_split)
+        .collect();
+    ensure!(
+        !selected_entries.is_empty(),
+        "manifest has no pairs in split '{}'",
+        selected_split
+    );
+    let mut pairs = Vec::with_capacity(selected_entries.len());
+    let mut decoded_hash_splits = BTreeMap::<String, (String, String)>::new();
+    for chunk in selected_entries.chunks(4) {
         let batch: Vec<Result<PreparedPairSources>> = std::thread::scope(|scope| {
             let handles: Vec<_> = chunk
                 .iter()
@@ -84,11 +272,165 @@ pub fn load_manifest_pairs(
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        for res in batch {
-            pairs.push(res?);
+        for (entry, result) in chunk.iter().zip(batch) {
+            let pair = result?;
+            ensure!(
+                pair.source_a_hash != pair.source_b_hash,
+                "pair {} uses identical source bytes on both sides",
+                entry.pair_id
+            );
+            for (side, hash) in [("A", &pair.source_a_hash), ("B", &pair.source_b_hash)] {
+                record_decoded_source_split(
+                    &mut decoded_hash_splits,
+                    hash,
+                    &entry.split,
+                    format!("{}:{side}", entry.pair_id),
+                )?;
+            }
+            pairs.push(pair);
         }
     }
     Ok(pairs)
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::{
+        CorpusManifest, PairManifestEntry, load_manifest_pairs, normalize_artist_identity,
+        record_decoded_source_split, validate_manifest_partition,
+    };
+    use crate::reimu::renderer::OutputFormat;
+    use std::path::PathBuf;
+
+    fn pair(
+        pair_id: &str,
+        family: &str,
+        split: &str,
+        track_a_sha256: Option<&str>,
+        track_b_sha256: Option<&str>,
+    ) -> PairManifestEntry {
+        PairManifestEntry {
+            pair_id: pair_id.to_string(),
+            stratum: "test".to_string(),
+            artist_family: family.to_string(),
+            split: split.to_string(),
+            track_a_path: PathBuf::from("a.flac"),
+            track_b_path: PathBuf::from("b.flac"),
+            track_a_id: None,
+            track_b_id: None,
+            track_a_sha256: track_a_sha256.map(str::to_string),
+            track_b_sha256: track_b_sha256.map(str::to_string),
+        }
+    }
+
+    fn manifest(pairs: Vec<PairManifestEntry>) -> CorpusManifest {
+        CorpusManifest {
+            version: "test_v1".to_string(),
+            pairs,
+        }
+    }
+
+    #[test]
+    fn manifest_partition_accepts_artist_disjoint_splits() {
+        let valid = manifest(vec![
+            pair("t1", "Alice__to__Bob", "tuning", None, None),
+            pair("t2", "bob__to__Carol", "tuning", None, None),
+            pair("h1", "Xavier__to__Yuki", "holdout", None, None),
+        ]);
+        validate_manifest_partition(&valid).unwrap();
+    }
+
+    #[test]
+    fn manifest_partition_rejects_artist_and_source_hash_leakage() {
+        let artist_leak = manifest(vec![
+            pair("t1", "Alice__to__Bob", "tuning", None, None),
+            pair("h1", "bob__to__Carol", "holdout", None, None),
+        ]);
+        assert!(validate_manifest_partition(&artist_leak).is_err());
+
+        let digest = "a".repeat(64);
+        let source_leak = manifest(vec![
+            pair("t1", "Alice__to__Bob", "tuning", Some(&digest), None),
+            pair("h1", "Carol__to__Dora", "holdout", None, Some(&digest)),
+        ]);
+        assert!(validate_manifest_partition(&source_leak).is_err());
+
+        let normalized_artist_leak = manifest(vec![
+            pair("t2", "Ａｌｉｃｅ__to__Eve", "tuning", None, None),
+            pair("h2", "alice__to__Frank", "holdout", None, None),
+        ]);
+        assert!(validate_manifest_partition(&normalized_artist_leak).is_err());
+        assert_eq!(normalize_artist_identity("ＡＬＩＣＥ"), "alice");
+
+        let mut tuning_track = pair("t3", "Mira__to__Noah", "tuning", None, None);
+        tuning_track.track_a_id = Some("recording-001".to_string());
+        let mut holdout_track = pair("h3", "Olive__to__Perry", "holdout", None, None);
+        holdout_track.track_b_id = Some("recording-001".to_string());
+        assert!(validate_manifest_partition(&manifest(vec![tuning_track, holdout_track])).is_err());
+
+        let self_pair_hash = "b".repeat(64);
+        let self_pair = manifest(vec![pair(
+            "self",
+            "Alice__to__Bob",
+            "tuning",
+            Some(&self_pair_hash),
+            Some(&self_pair_hash),
+        )]);
+        assert!(validate_manifest_partition(&self_pair).is_err());
+    }
+
+    #[test]
+    fn manifest_partition_rejects_invalid_identity_and_split_metadata() {
+        let duplicate_id = manifest(vec![
+            pair("same", "Alice__to__Bob", "tuning", None, None),
+            pair("same", "Carol__to__Dora", "holdout", None, None),
+        ]);
+        assert!(validate_manifest_partition(&duplicate_id).is_err());
+
+        let invalid_split = manifest(vec![pair("x", "Alice__to__Bob", "validation", None, None)]);
+        assert!(validate_manifest_partition(&invalid_split).is_err());
+    }
+
+    #[test]
+    fn split_filtered_loading_requires_complete_source_provenance() {
+        let manifest = manifest(vec![
+            pair("t1", "Alice__to__Bob", "tuning", None, None),
+            pair("h1", "Xavier__to__Yuki", "holdout", None, None),
+        ]);
+        let path = std::env::temp_dir().join(format!(
+            "uuz-split-filter-manifest-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let error = match load_manifest_pairs(&path, OutputFormat::default(), "holdout") {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("split-filtered loading accepted incomplete source provenance"),
+        };
+        let _ = std::fs::remove_file(&path);
+        assert!(error.contains("split-filtered loading requires track IDs"));
+    }
+
+    #[test]
+    fn decoded_source_hashes_cannot_cross_splits_without_manifest_hash_fields() {
+        let mut observed = std::collections::BTreeMap::new();
+        let content_hash = "same-decoded-file-hash";
+        record_decoded_source_split(
+            &mut observed,
+            content_hash,
+            "tuning",
+            "tuning_pair:A".to_string(),
+        )
+        .unwrap();
+        assert!(
+            record_decoded_source_split(
+                &mut observed,
+                content_hash,
+                "holdout",
+                "holdout_pair:B".to_string(),
+            )
+            .is_err()
+        );
+    }
 }
 
 // ─── Synthetic Stratified 12-Pair Pilot Corpus ───────────────────────

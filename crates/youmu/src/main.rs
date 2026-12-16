@@ -3,7 +3,7 @@
 //!
 //! Designed for fast hands-on mixing of any two input tracks (FLAC / MP3 / WAV / OGG / M4A / AAC):
 //! - `--inspect`: Inspect BPM, key/Camelot, cues, and top candidate transitions.
-//! - Default preview mode: Render `[lead + transition + tail]` in ~30-150 ms for rapid iteration.
+//! - Default preview mode: Render a short `[lead + transition + tail]` clip for rapid iteration.
 //! - `--full`: Render complete seamless two-track mix (`Track A + transition + Track B`).
 //! - Manual overrides: Override exit/entry/duration/bars/snap/style/tempo/bass-swap/echo/gain
 //!   on top of any planner or `--plan plan.json` (zero silent repair).
@@ -123,7 +123,7 @@ MODES:
 
 PLANNING & PLAN JSON:
   --planner <NAME>           Base planner: uuz|ga|folia|splayer|melox|time|manual (default: uuz)
-  --budget <B>               Search render budget for uuz/ga (default: 8)
+  --budget <B>               Search render budget for uuz/ga, must be > 0 (default: 8)
   --seed <N>                 Deterministic RNG seed (default: 20261214)
   --fitness <v6|v7>          Render objective for search (default: v7, which also counts skipped music)
   --nkd-model <JSON>         Override the student (a v6 student also needs --fitness v6)
@@ -137,15 +137,15 @@ MANUAL MIXING OVERRIDES (zero silent repair; invalid bounds fail loudly):
   --bars <N>                 Transition duration in 4/4 bars (requires detected beat grid)
   --snap <MODE>              Snap manual exit/entry: none|beat|downbeat (default: none)
   --style <STYLE>            Fade style: blend|handoff|beatmix|plateau|ringout
-  --handoff <0.1..0.9>       Handoff midpoint ratio for handoff/beatmix/plateau/ringout
-  --together <0.0..0.7>      Equal-power plateau width for --style plateau (default: 0.50)
+  --handoff <0.1..0.9>       Handoff midpoint ratio, outside this range is rejected
+  --together <0.0..0.7>      Equal-power plateau width, outside this range is rejected
   --curve <CURVE>            Crossfade curve: equal-power|linear|s-curve
   --tempo <MODE>             Tempo alignment: original|outgoing|match
   --bass-swap / --no-bass-swap
   --bass-swap-range <S:E>    Normalized bass-swap window (e.g. 0.4:0.6)
   --echo-out / --no-echo-out Enable/disable low-passed echo-out tail on outgoing track
-  --gain-b <auto|dB>         Track B loudness gain: 'auto' (LUFS match) or dB (e.g. 0, -1.5)
-  --headroom <dB>            Overlap headroom attenuation in dB (e.g. -1.2)
+  --gain-b <auto|dB>         Track B gain: 'auto' or -20..=12.04 dB
+  --headroom <dB>            Overlap headroom attenuation in -6..=0 dB
 
 CACHE:
   --cache-dir <DIR>          Disk cache directory for TrackAnalysis JSON (default: <temp>/youmu_cache)
@@ -155,7 +155,7 @@ EXAMPLES:
   # 1. Inspect BPM, key/Camelot, cues, and candidate plans
   youmu song_a.flac song_b.mp3 --inspect
 
-  # 2. Quick auto preview (UUZ NKD-HEO, B=8, <0.5s)
+  # 2. Quick auto preview (UUZ NKD-HEO, B=8; runtime depends on input and hardware)
   youmu song_a.flac song_b.mp3 -o preview.wav
 
   # 3. Manual mix: exit 16s before A's end, enter B at 8.0s, 8-bar plateau mix + bass swap
@@ -364,6 +364,20 @@ where
         bail!("cannot specify both --duration and --bars at the same time");
     }
 
+    validate_cli_ranges(
+        budget_b,
+        exit_secs,
+        entry_secs,
+        duration_secs,
+        bars,
+        handoff,
+        together,
+        gain_b,
+        headroom_db,
+        lead_secs,
+        tail_secs,
+    )?;
+
     // If the user explicitly supplied exit, entry, and duration/bars without asking for a search
     // planner, default straight to `Manual` (0 ms planning) so manual iteration is instantaneous.
     if !planner_explicit
@@ -383,7 +397,7 @@ where
         inspect,
         full_mix,
         planner,
-        budget_b: budget_b.max(1),
+        budget_b,
         seed,
         nkd_model,
         fitness_mode,
@@ -404,10 +418,78 @@ where
         echo_out,
         gain_b,
         headroom_db,
-        lead_secs: lead_secs.max(0.0),
-        tail_secs: tail_secs.max(0.5),
+        lead_secs,
+        tail_secs,
         cache_dir: if no_cache { None } else { cache_dir },
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_cli_ranges(
+    budget_b: usize,
+    exit_secs: Option<f64>,
+    entry_secs: Option<f64>,
+    duration_secs: Option<f64>,
+    bars: Option<u32>,
+    handoff: Option<f32>,
+    together: Option<f32>,
+    gain_b: Option<GainBChoice>,
+    headroom_db: Option<f64>,
+    lead_secs: f64,
+    tail_secs: f64,
+) -> Result<()> {
+    if budget_b == 0 {
+        bail!("--budget must be greater than zero");
+    }
+    if let Some(exit) = exit_secs
+        && !exit.is_finite()
+    {
+        bail!("--exit must be finite (got {exit})");
+    }
+    if let Some(entry) = entry_secs
+        && (!entry.is_finite() || entry < 0.0)
+    {
+        bail!("--entry must be finite and >= 0.0s (got {entry})");
+    }
+    if let Some(duration) = duration_secs
+        && (!duration.is_finite() || duration < 0.5)
+    {
+        bail!("--duration must be finite and >= 0.5s (got {duration})");
+    }
+    if let Some(bar_count) = bars
+        && !(1..=32).contains(&bar_count)
+    {
+        bail!("--bars must be in 1..=32 (got {bar_count})");
+    }
+    if let Some(value) = handoff
+        && (!value.is_finite() || !(0.1..=0.9).contains(&value))
+    {
+        bail!("--handoff must be in 0.1..=0.9 (got {value})");
+    }
+    if let Some(value) = together
+        && (!value.is_finite() || !(0.0..=0.7).contains(&value))
+    {
+        bail!("--together must be in 0.0..=0.7 (got {value})");
+    }
+    if let Some(GainBChoice::Decibels(db)) = gain_b {
+        let min_db = 20.0 * 0.1_f64.log10();
+        let max_db = 20.0 * 4.0_f64.log10();
+        if !db.is_finite() || !(min_db..=max_db).contains(&db) {
+            bail!("--gain-b dB must be in {min_db:.2}..={max_db:.2} dB (got {db})");
+        }
+    }
+    if let Some(headroom) = headroom_db
+        && (!headroom.is_finite() || !(-6.0..=0.0).contains(&headroom))
+    {
+        bail!("--headroom must be in -6.0..=0.0 dB (got {headroom})");
+    }
+    if !lead_secs.is_finite() || lead_secs < 0.0 {
+        bail!("--lead must be finite and >= 0.0s (got {lead_secs})");
+    }
+    if !tail_secs.is_finite() || tail_secs < 0.5 {
+        bail!("--tail must be finite and >= 0.5s (got {tail_secs})");
+    }
+    Ok(())
 }
 
 fn load_or_analyze_track(
@@ -472,7 +554,7 @@ fn resolve_exit_time(raw_exit: f64, analysis_a: &TrackAnalysis) -> f64 {
     let sounding_end =
         (f64::from(analysis_a.duration) - f64::from(analysis_a.energy.trailing_silence)).max(0.0);
     if raw_exit < 0.0 {
-        (sounding_end + raw_exit).max(0.0)
+        sounding_end + raw_exit
     } else {
         raw_exit
     }
@@ -540,6 +622,12 @@ fn apply_manual_overrides(
     // 2. Exit / Entry timestamps (+ optional beat/downbeat snapping)
     if let Some(raw_exit) = cli.exit_secs {
         let resolved = resolve_exit_time(raw_exit, analysis_a);
+        if !resolved.is_finite() || resolved < 0.0 {
+            bail!(
+                "--exit resolves to {:.3}s, outside Track A's sounding range",
+                resolved
+            );
+        }
         if cli.snap != SnapMode::None {
             if let Some(grid) = tail_grid {
                 if let Some(snapped) = nearest_grid_point(grid, resolved, cli.snap) {
@@ -642,8 +730,8 @@ fn apply_manual_overrides(
     }
 
     // 4. Style, handoff, together, curve
-    let h_val = cli.handoff.unwrap_or(0.5).clamp(0.1, 0.9);
-    let t_val = cli.together.unwrap_or(0.5).clamp(0.0, 0.7);
+    let h_val = cli.handoff.unwrap_or(0.5);
+    let t_val = cli.together.unwrap_or(0.5);
     if let Some(st) = cli.style {
         plan.style = match st {
             StyleChoice::Blend => FadeStyle::Blend,
@@ -669,14 +757,14 @@ fn apply_manual_overrides(
                 handoff: ho,
                 together: to,
             } => FadeStyle::PlateauMix {
-                handoff: cli.handoff.unwrap_or(ho).clamp(0.1, 0.9),
-                together: cli.together.unwrap_or(to).clamp(0.0, 0.7),
+                handoff: cli.handoff.unwrap_or(ho),
+                together: cli.together.unwrap_or(to),
             },
             FadeStyle::RingOut {
                 handoff: ho,
                 landed,
             } => FadeStyle::RingOut {
-                handoff: cli.handoff.unwrap_or(ho).clamp(0.1, 0.9),
+                handoff: cli.handoff.unwrap_or(ho),
                 landed,
             },
             other => other,
@@ -711,16 +799,22 @@ fn apply_manual_overrides(
     if let Some(gb) = cli.gain_b {
         plan.incoming_gain_adjustment = match gb {
             GainBChoice::Auto => incoming_gain(config, 1.0, Some(analysis_a), Some(analysis_b)),
-            GainBChoice::Decibels(db) => 10f64.powf(db / 20.0).clamp(0.1, 4.0),
+            GainBChoice::Decibels(db) => 10f64.powf(db / 20.0),
         };
     }
     if let Some(hr) = cli.headroom_db {
-        plan.overlap_headroom_db = hr.clamp(-6.0, 0.0);
+        plan.overlap_headroom_db = hr;
     }
 
     // 6. Strict bounds validation (zero silent repair!)
     let a_dur = f64::from(analysis_a.duration);
     let b_dur = f64::from(analysis_b.duration);
+    if !plan.start_time.is_finite()
+        || !plan.incoming_start.is_finite()
+        || !plan.duration.is_finite()
+    {
+        bail!("transition times and duration must be finite");
+    }
     if plan.start_time < 0.0 || plan.outgoing_end() > a_dur + 0.05 {
         bail!(
             "outgoing transition [{:.2}s .. {:.2}s] out of Track A bounds [0.00s .. {:.2}s]",
@@ -1124,6 +1218,57 @@ mod tests {
     }
 
     #[test]
+    fn cli_rejects_out_of_range_values_instead_of_clamping() {
+        let invalid_cases: &[&[&str]] = &[
+            &["--budget", "0"],
+            &["--lead", "-0.1"],
+            &["--lead", "NaN"],
+            &["--tail", "0.49"],
+            &["--tail", "inf"],
+            &["--handoff", "0.09"],
+            &["--handoff", "0.91"],
+            &["--together", "-0.01"],
+            &["--together", "0.71"],
+            &["--gain-b", "-20.1dB"],
+            &["--gain-b", "13dB"],
+            &["--headroom", "-6.1"],
+            &["--headroom", "0.1"],
+            &["--entry", "NaN"],
+            &["--duration", "NaN"],
+            &["--bars", "0"],
+            &["--bars", "33"],
+        ];
+
+        for flags in invalid_cases {
+            let mut argv = vec!["youmu", "a.wav", "b.wav"];
+            argv.extend_from_slice(flags);
+            let result = parse_args_from(argv.into_iter().map(String::from));
+            assert!(result.is_err(), "accepted out-of-range args {flags:?}");
+        }
+
+        let endpoint_values = [
+            "youmu",
+            "a.wav",
+            "b.wav",
+            "--handoff",
+            "0.1",
+            "--together",
+            "0.7",
+            "--gain-b",
+            "-20dB",
+            "--headroom",
+            "-6",
+            "--lead",
+            "0",
+            "--tail",
+            "0.5",
+            "--budget",
+            "1",
+        ];
+        assert!(parse_args_from(endpoint_values.into_iter().map(String::from)).is_ok());
+    }
+
+    #[test]
     fn manual_overrides_and_full_mix_render_preserve_bounds_and_duration() {
         let format = OutputFormat::default();
         let pairs = build_pilot_corpus(format).expect("pilot corpus");
@@ -1190,8 +1335,42 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(
-            apply_manual_overrides(plan, &bad_cli, &config, &pair.analysis_a, &pair.analysis_b)
-                .is_err()
+            apply_manual_overrides(
+                plan.clone(),
+                &bad_cli,
+                &config,
+                &pair.analysis_a,
+                &pair.analysis_b,
+            )
+            .is_err()
+        );
+
+        let too_early = parse_args_from(
+            [
+                "youmu",
+                "a.wav",
+                "b.wav",
+                "--exit",
+                "-999",
+                "--entry",
+                "0",
+                "--duration",
+                "0.5",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            apply_manual_overrides(
+                plan,
+                &too_early,
+                &config,
+                &pair.analysis_a,
+                &pair.analysis_b
+            )
+            .is_err()
         );
     }
 }

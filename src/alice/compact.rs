@@ -426,7 +426,13 @@ fn eval_plan_cached(
     }
     let render_started = Instant::now();
     let rendered = render_candidate(sources, plan, sources.format, policy);
-    render_ms.set(render_ms.get() + render_started.elapsed().as_secs_f64() * 1000.0);
+    let elapsed_render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+    render_ms.set(render_ms.get() + elapsed_render_ms);
+    cache.record_render(
+        rendered.metrics.rendered_frames,
+        sources.format.sample_rate,
+        elapsed_render_ms,
+    );
     let breakdown = match mode {
         CompactFitnessMode::ProxyV2 => evaluate_proxy_fitness_v2(
             &rendered.plan_snapshot,
@@ -706,18 +712,11 @@ fn project_genome_to_unseen<'a>(
         })
 }
 
-fn compute_cap_reached(
-    started: Instant,
-    render_ms: &Cell<f64>,
-    render_ms_at_start: f64,
-    operator_preparation_wall_ms: f64,
-    compute_cap_ms: Option<f64>,
-) -> bool {
+fn compute_cap_reached(started_cpu_seconds: Option<f64>, compute_cap_ms: Option<f64>) -> bool {
     compute_cap_ms.is_some_and(|cap| {
-        operator_preparation_wall_ms
-            + (started.elapsed().as_secs_f64() * 1000.0 - (render_ms.get() - render_ms_at_start))
-                .max(0.0)
-            >= cap
+        started_cpu_seconds
+            .zip(crate::patchouli::resources::current_thread_cpu_time_seconds())
+            .is_some_and(|(start, end)| (end - start) * 1000.0 >= cap)
     })
 }
 
@@ -868,6 +867,8 @@ fn run_simple_method_impl(
     mut progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> CompactRunResult {
     let t_start = Instant::now();
+    let compute_cpu_start = crate::patchouli::resources::current_thread_cpu_time_seconds();
+    let compute_cap_hit = || compute_cap_reached(compute_cpu_start, compute_cap_ms);
     let n = compact_space.len();
     let render_ms = Cell::new(0.0);
 
@@ -1001,7 +1002,13 @@ fn run_simple_method_impl(
         }
         SimpleMethod::TwoStageTopK => {
             let tp = Instant::now();
-            let mut ranked: Vec<&DecodedCandidate> = compact_space.values().collect();
+            let mut ranked: Vec<&DecodedCandidate> = Vec::new();
+            for candidate in compact_space.values() {
+                if !ranked.is_empty() && compute_cap_hit() {
+                    break;
+                }
+                ranked.push(candidate);
+            }
             ranked.sort_by(|a, b| {
                 cheap_surrogate_score(a, &[], mode)
                     .total_cmp(&cheap_surrogate_score(b, &[], mode))
@@ -1018,6 +1025,9 @@ fn run_simple_method_impl(
                 if evals.len() >= budget_b {
                     break;
                 }
+                if !evals.is_empty() && compute_cap_hit() {
+                    break;
+                }
                 let k = canonicalize_plan(&p);
                 if seen.insert(k) {
                     let ps = score_any(&p);
@@ -1026,6 +1036,9 @@ fn run_simple_method_impl(
             }
             for cand in ranked {
                 if evals.len() >= budget_b {
+                    break;
+                }
+                if !evals.is_empty() && compute_cap_hit() {
                     break;
                 }
                 if seen.insert(cand.canonical_key.clone()) {
@@ -1060,6 +1073,9 @@ fn run_simple_method_impl(
             let mut evals: Vec<CompactEval> = Vec::with_capacity(budget_b);
             let total = pool.len().min(budget_b);
             for (index, cand) in pool.into_iter().take(budget_b).enumerate() {
+                if !evals.is_empty() && compute_cap_hit() {
+                    break;
+                }
                 evals.push(eval_one(
                     &cand.plan,
                     Some(cand.genome),
@@ -1102,7 +1118,7 @@ fn run_simple_method_impl(
                 evals.push(eval_one(&folia_plan, None, &ps, cache));
             }
 
-            while evals.len() < budget_b {
+            while evals.len() < budget_b && !compute_cap_hit() {
                 evals.sort_by(cmp_compact);
                 let anchor_t = evals[0].plan.start_time;
                 let anchor_d = evals[0].plan.duration;
@@ -1169,7 +1185,10 @@ fn run_simple_method_impl(
             let (folia_plan, _) = plan_folia_simple(ctx.config, ctx.outgoing, ctx.incoming);
             let curr_plan = plan_for_pair(ctx.config, ctx.outgoing, ctx.incoming);
             for p in [folia_plan, curr_plan] {
-                if pop.len() >= ga_params.population || seen.len() >= budget_b {
+                if pop.len() >= ga_params.population
+                    || seen.len() >= budget_b
+                    || (!pop.is_empty() && compute_cap_hit())
+                {
                     break;
                 }
                 let k = canonicalize_plan(&p);
@@ -1181,7 +1200,10 @@ fn run_simple_method_impl(
             let mut pool: Vec<&DecodedCandidate> = compact_space.values().collect();
             rng.shuffle(&mut pool);
             for cand in pool {
-                if pop.len() >= ga_params.population || seen.len() >= budget_b {
+                if pop.len() >= ga_params.population
+                    || seen.len() >= budget_b
+                    || (!pop.is_empty() && compute_cap_hit())
+                {
                     break;
                 }
                 if seen.insert(cand.canonical_key.clone()) {
@@ -1211,13 +1233,7 @@ fn run_simple_method_impl(
                     && seen.len() < budget_b
                     && attempts < 40
                 {
-                    if compute_cap_reached(
-                        operator_started,
-                        &render_ms,
-                        render_ms_at_operator_start,
-                        operator_preparation_wall_ms,
-                        compute_cap_ms,
-                    ) {
+                    if compute_cap_hit() {
                         break;
                     }
                     attempts += 1;
@@ -1314,13 +1330,7 @@ fn run_simple_method_impl(
                                 dist(a).total_cmp(&dist(b))
                             })
                     };
-                    if compute_cap_reached(
-                        operator_started,
-                        &render_ms,
-                        render_ms_at_operator_start,
-                        operator_preparation_wall_ms,
-                        compute_cap_ms,
-                    ) {
+                    if compute_cap_hit() {
                         break;
                     }
                     let child = proposal;
@@ -1389,13 +1399,7 @@ fn run_simple_method_impl(
                     renderer_wall_ms: render_ms.get(),
                     actual_renderer_calls: cache.misses - renderer_calls_before,
                     cache_hits: cache.hits - cache_hits_before,
-                    compute_cap_hit: compute_cap_reached(
-                        operator_started,
-                        &render_ms,
-                        render_ms_at_operator_start,
-                        operator_preparation_wall_ms,
-                        compute_cap_ms,
-                    ),
+                    compute_cap_hit: compute_cap_hit(),
                     ..proposal_stats
                 }),
             }
@@ -1418,7 +1422,7 @@ fn run_simple_method_impl(
             // correlation on real audio, while giving the online KNN surrogate full recipe coverage).
             let (fh_plan, _) = plan_folia_splayer_hybrid(ctx.config, ctx.outgoing, ctx.incoming);
             let fk = canonicalize_plan(&fh_plan);
-            if seen.len() < budget_b && seen.insert(fk) {
+            if seen.len() < budget_b && (seen.is_empty() || !compute_cap_hit()) && seen.insert(fk) {
                 let ps = score_any(&fh_plan);
                 archive.push(eval_one(&fh_plan, None, &ps, cache));
             }
@@ -1435,10 +1439,15 @@ fn run_simple_method_impl(
                 }
                 let recipe_keys: Vec<RecipeKind> = by_recipe.keys().copied().collect();
                 let mut round = 0usize;
-                while seen.len() < init_target && seen.len() < budget_b && round < 4 {
+                while seen.len() < init_target
+                    && seen.len() < budget_b
+                    && round < 4
+                    && !compute_cap_hit()
+                {
                     let mut added = false;
                     for rk in &recipe_keys {
-                        if seen.len() >= init_target || seen.len() >= budget_b {
+                        if seen.len() >= init_target || seen.len() >= budget_b || compute_cap_hit()
+                        {
                             break;
                         }
                         let pool: Vec<&DecodedCandidate> = by_recipe[rk]
@@ -1471,7 +1480,7 @@ fn run_simple_method_impl(
             // Screens M=16 virtual offspring via fast subsampled matching + online KNN-LCB,
             // rendering ONLY the top 2 per generation (1 exploitation + 1 annealed-LCB).
             let evo_limit = budget_b.saturating_sub(memetic_reserve);
-            while seen.len() < evo_limit {
+            while seen.len() < evo_limit && !compute_cap_hit() {
                 archive.sort_by(cmp_compact);
                 let progress = (seen.len() as f64 / evo_limit.max(1) as f64).clamp(0.0, 1.0);
                 let annealed_kappa = 0.30 * (1.0 - progress);
@@ -1549,7 +1558,7 @@ fn run_simple_method_impl(
                 }
                 let mut rendered_any = false;
                 for kappa in [0.0_f64, annealed_kappa] {
-                    if seen.len() >= evo_limit {
+                    if seen.len() >= evo_limit || compute_cap_hit() {
                         break;
                     }
                     let next_pick = virtual_pool
@@ -1579,7 +1588,7 @@ fn run_simple_method_impl(
 
             // Phase 3: Memetic Local Refinement around the global best rendered candidate using
             // the online KNN surrogate (pure exploitation, kappa = 0.0).
-            while seen.len() < budget_b {
+            while seen.len() < budget_b && !compute_cap_hit() {
                 archive.sort_by(cmp_compact);
                 let best_plan = &archive[0].plan;
                 let mut local_neighbors: Vec<&DecodedCandidate> = all_cands
@@ -1640,29 +1649,30 @@ fn run_simple_method_impl(
             //   - Fuse offline NKD Student (55%) + online KNN render archive (45%) for remaining
             //     renders + 1-2 memetic local refinements around the verified best render.
             let tp = Instant::now();
-            let mut scored: Vec<(&DecodedCandidate, f64)> = compact_space
-                .values()
-                .map(|c| {
-                    let score = if mode == CompactFitnessMode::UuzV7 {
-                        nkd_student.predict(&extract_v7_features(
-                            &c.plan,
-                            &c.pair_score,
-                            ctx.outgoing,
-                            ctx.incoming,
-                            ctx.effective_end,
-                        ))
-                    } else {
-                        nkd_student.predict(&extract_virtual_features(
-                            &c.plan,
-                            &c.pair_score,
-                            ctx.outgoing,
-                            ctx.incoming,
-                            ctx.effective_end,
-                        ))
-                    };
-                    (c, score)
-                })
-                .collect();
+            let mut scored: Vec<(&DecodedCandidate, f64)> = Vec::new();
+            for candidate in compact_space.values() {
+                if !scored.is_empty() && compute_cap_hit() {
+                    break;
+                }
+                let score = if mode == CompactFitnessMode::UuzV7 {
+                    nkd_student.predict(&extract_v7_features(
+                        &candidate.plan,
+                        &candidate.pair_score,
+                        ctx.outgoing,
+                        ctx.incoming,
+                        ctx.effective_end,
+                    ))
+                } else {
+                    nkd_student.predict(&extract_virtual_features(
+                        &candidate.plan,
+                        &candidate.pair_score,
+                        ctx.outgoing,
+                        ctx.incoming,
+                        ctx.effective_end,
+                    ))
+                };
+                scored.push((candidate, score));
+            }
             scored.sort_by(|a, b| {
                 a.1.total_cmp(&b.1)
                     .then_with(|| a.0.canonical_key.cmp(&b.0.canonical_key))
@@ -1682,7 +1692,10 @@ fn run_simple_method_impl(
             }
             let (fh_plan, _) = plan_folia_splayer_hybrid(ctx.config, ctx.outgoing, ctx.incoming);
             let fk = canonicalize_plan(&fh_plan);
-            if seen.len() < budget_b && seen.insert(fk) {
+            if seen.len() < budget_b
+                && (archive.is_empty() || !compute_cap_hit())
+                && seen.insert(fk)
+            {
                 let ps = score_any(&fh_plan);
                 archive.push(eval_one(&fh_plan, None, &ps, cache));
             }
@@ -1693,6 +1706,9 @@ fn run_simple_method_impl(
                 .max(2)
                 .min(budget_b);
             for &(cand, _) in &scored {
+                if !archive.is_empty() && compute_cap_hit() {
+                    break;
+                }
                 if seen.len() >= phase1_target || seen.len() >= budget_b {
                     break;
                 }
@@ -1719,7 +1735,7 @@ fn run_simple_method_impl(
             // 3. Hybrid Online-Residual + NKD Student Evolution over top-192 Student shortlist.
             let evo_limit = budget_b.saturating_sub(memetic_reserve);
             let shortlist_len = scored.len().min(192);
-            while seen.len() < evo_limit {
+            while seen.len() < evo_limit && !compute_cap_hit() {
                 archive.sort_by(cmp_compact);
                 let progress = (seen.len() as f64 / evo_limit.max(1) as f64).clamp(0.0, 1.0);
                 let kappa = 0.25 * (1.0 - progress);
@@ -1752,7 +1768,7 @@ fn run_simple_method_impl(
             }
 
             // 4. Memetic Local Refinement around the verified Signal-Domain best render.
-            while seen.len() < budget_b {
+            while seen.len() < budget_b && !compute_cap_hit() {
                 archive.sort_by(cmp_compact);
                 let best_plan = &archive[0].plan;
                 let pick = scored
