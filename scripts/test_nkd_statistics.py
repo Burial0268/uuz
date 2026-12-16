@@ -40,6 +40,7 @@ class PairedStatisticsTests(unittest.TestCase):
     def test_exact_sign_flip_p_value_and_pair_count_guard(self):
         result = stats.paired_inference([-1.0, -1.0, -1.0], bootstrap_replicates=100, seed=7)
         self.assertAlmostEqual(result["paired_permutation_p_two_sided"], 0.25)
+        self.assertEqual(result["smallest_possible_p"], 0.25)
         with self.assertRaisesRegex(ValueError, "at least two"):
             stats.paired_inference([0.0])
 

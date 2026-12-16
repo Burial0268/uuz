@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import subprocess
 import unicodedata
 from collections import defaultdict
@@ -267,6 +268,12 @@ def eval_per_pair_metrics(rows: list, preds: np.ndarray, y: np.ndarray):
     }
 
 
+def credited_artists(credit):
+    """Same rule as credited_artists in src/patchouli/corpus.rs, for a casefolded credit."""
+    names = re.split(r"[,&;、]|\b(?:feat\b\.?|ft\b\.?|featuring\b)", credit)
+    return [name.strip() for name in names if name.strip()]
+
+
 def load_manifest(path: Path):
     """Read pair credits and check the split before using any rows in a fold."""
     pairs = {}
@@ -276,9 +283,10 @@ def load_manifest(path: Path):
         if not pid or pid in pairs or split not in ("tuning", "holdout"):
             raise ValueError(f"invalid or duplicate manifest pair {pid!r}")
         family = unicodedata.normalize("NFKC", pair["artist_family"]).casefold()
-        artists = [name.strip() for name in family.split("__to__")]
-        if len(artists) != 2 or not all(artists):
+        sides = [credited_artists(side) for side in family.split("__to__")]
+        if len(sides) != 2 or not all(sides):
             raise ValueError(f"invalid artist_family for {pid!r}")
+        artists = sides[0] + sides[1]
         for artist in artists:
             if artist_splits.setdefault(artist, split) != split:
                 raise ValueError(f"artist {artist!r} occurs in both tuning and holdout")
@@ -345,8 +353,10 @@ def load_dataset(path: Path, manifest=None):
                 raise ValueError(f"mixed fitness versions on line {line_no}")
             fitness_version = fitness
             if fitness == V7:
-                row_weights = row.get("objective_weights", V7_BASE_WEIGHTS.tolist())
-                weights = np.asarray(row_weights, dtype=np.float64)
+                # The default weights have changed, so a missing value cannot be guessed.
+                if row.get("objective_weights") is None:
+                    raise ValueError(f"v7 row without objective_weights on line {line_no}")
+                weights = np.asarray(row["objective_weights"], dtype=np.float64)
                 if (
                     weights.shape != (5,)
                     or not np.isfinite(weights).all()
@@ -390,7 +400,7 @@ def load_dataset(path: Path, manifest=None):
         metadata.update(
             fitness_version=V7,
             feature_names=SCHEMAS[V7],
-            objective_weights=(objective_weights if objective_weights is not None else V7_BASE_WEIGHTS).tolist(),
+            objective_weights=objective_weights.tolist(),
         )
     return tune_rows, hold_rows, metadata
 

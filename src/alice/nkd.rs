@@ -289,7 +289,8 @@ pub struct NkdStudentModel {
     pub analysis_version: String,
     #[serde(default)]
     pub feature_names: Vec<String>,
-    #[serde(default = "default_v7_objective_weights")]
+    /// All zeros when the file has none, which a v7 run rejects.
+    #[serde(default)]
     pub objective_weights: [f64; 5],
     #[serde(default)]
     pub training_strategy: String,
@@ -302,10 +303,6 @@ pub struct NkdStudentModel {
     pub feature_std: Vec<f64>,
     /// Blend weight in `[0, 1]`: `w * tree_pred + (1 - w) * linear_pred`.
     pub blend_tree_weight: f64,
-}
-
-fn default_v7_objective_weights() -> [f64; 5] {
-    V7_BASE_WEIGHTS
 }
 
 impl Default for NkdStudentModel {

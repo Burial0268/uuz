@@ -80,6 +80,8 @@ def paired_inference(differences, bootstrap_replicates=20_000, seed=20_261_217):
         "mean_candidate_minus_reference": observed,
         "bootstrap_ci_95": [lo, hi],
         "paired_permutation_p_two_sided": p_value,
+        # Compare this, times the number of tests, with the threshold before running a study.
+        "smallest_possible_p": 2 / 2**n if n <= 16 else 1 / (bootstrap_replicates + 1),
         "permutation_mode": permutation_mode,
         "permutation_replicates": permutation_replicates,
         "bootstrap_replicates": bootstrap_replicates,

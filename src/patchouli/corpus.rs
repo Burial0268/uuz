@@ -6,7 +6,7 @@
 //! downbeats, sections, vocal risk windows, multiband energy, and outro classes without bundling any
 //! copyrighted audio.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +54,47 @@ pub fn normalize_track_identity(value: &str) -> String {
     normalize_artist_identity(value)
 }
 
+/// Split `text` at the first `feat.`, `ft.` or `featuring` that starts a word.
+fn split_guests(text: &str) -> (&str, Option<&str>) {
+    ["featuring ", "feat.", "feat ", "ft.", "ft "]
+        .iter()
+        .filter_map(|tag| {
+            text.match_indices(tag)
+                .map(|(start, _)| (start, start + tag.len()))
+                .find(|(start, _)| !text[..*start].ends_with(char::is_alphanumeric))
+        })
+        .min()
+        .map_or((text, None), |(start, end)| {
+            (&text[..start], Some(&text[end..]))
+        })
+}
+
+/// Every name in a credit such as `A, B & C feat. D`. Splitting a band name like
+/// `Simon & Garfunkel` does no harm, because it only makes the split check stricter.
+pub fn credited_artists(credit: &str) -> BTreeSet<String> {
+    let credit = normalize_artist_identity(credit);
+    let (main, guests) = split_guests(&credit);
+    [main, guests.unwrap_or("")]
+        .into_iter()
+        .flat_map(|part| part.split([',', '&', ';', '、']))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The credit of an `Artist - Title (feat. Guest)` file name, with the guests included.
+pub fn file_artist_credit(stem: &str) -> String {
+    let stem = normalize_artist_identity(stem);
+    let (artist, title) = stem.split_once(" - ").unwrap_or((&stem, ""));
+    match split_guests(title).1 {
+        Some(guests) => {
+            let guests = guests.split([')', ']']).next().unwrap_or("").trim();
+            format!("{}, {guests}", artist.trim())
+        }
+        None => artist.trim().to_string(),
+    }
+}
+
 /// Validate the identities and split labels used by research corpus manifests.
 /// Shared artists and declared source hashes must remain within one split.
 pub fn validate_manifest_partition(manifest: &CorpusManifest) -> Result<()> {
@@ -85,18 +126,25 @@ pub fn validate_manifest_partition(manifest: &CorpusManifest) -> Result<()> {
             pair.pair_id
         );
 
-        let artists: Vec<String> = pair
+        let mut artists: Vec<BTreeSet<String>> = pair
             .artist_family
             .split("__to__")
-            .map(normalize_artist_identity)
+            .map(credited_artists)
             .collect();
         ensure!(
-            artists.len() == 2 && artists.iter().all(|artist| !artist.is_empty()),
+            artists.len() == 2 && artists.iter().all(|names| !names.is_empty()),
             "invalid artist_family for pair {}",
             pair.pair_id
         );
+        // Older manifests leave the guests named in a title out of `artist_family`.
+        for (names, id) in artists.iter_mut().zip([&pair.track_a_id, &pair.track_b_id]) {
+            names.extend(
+                id.iter()
+                    .flat_map(|id| credited_artists(&file_artist_credit(id))),
+            );
+        }
         ensure!(
-            artists[0] != artists[1],
+            artists[0].is_disjoint(&artists[1]),
             "pair {} uses the same artist on both sides",
             pair.pair_id
         );
@@ -110,11 +158,11 @@ pub fn validate_manifest_partition(manifest: &CorpusManifest) -> Result<()> {
                 pair.pair_id
             );
         }
-        for artist in artists {
+        for artist in artists.into_iter().flatten() {
             if let Some(previous_split) = artist_splits.get(&artist) {
                 ensure!(
                     previous_split == &pair.split,
-                    "artist identity crosses tuning and holdout splits"
+                    "artist {artist:?} crosses tuning and holdout splits"
                 );
             } else {
                 artist_splits.insert(artist, pair.split.clone());
@@ -296,8 +344,9 @@ pub fn load_manifest_pairs(
 #[cfg(test)]
 mod manifest_tests {
     use super::{
-        CorpusManifest, PairManifestEntry, load_manifest_pairs, normalize_artist_identity,
-        record_decoded_source_split, validate_manifest_partition,
+        CorpusManifest, PairManifestEntry, credited_artists, file_artist_credit,
+        load_manifest_pairs, normalize_artist_identity, record_decoded_source_split,
+        validate_manifest_partition,
     };
     use crate::reimu::renderer::OutputFormat;
     use std::path::PathBuf;
@@ -338,6 +387,36 @@ mod manifest_tests {
             pair("h1", "Xavier__to__Yuki", "holdout", None, None),
         ]);
         validate_manifest_partition(&valid).unwrap();
+    }
+
+    #[test]
+    fn joint_credits_count_as_each_named_artist() {
+        let names = |credit: &str| credited_artists(credit).into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            names("Ana, Ben & Cy feat. Dee"),
+            ["ana", "ben", "cy", "dee"]
+        );
+        assert_eq!(names("Ana、Ben"), ["ana", "ben"]);
+        assert_eq!(names("Daft Punk"), ["daft punk"]);
+        assert_eq!(
+            file_artist_credit("Ana - Six (feat. Eli) - Live"),
+            "ana, eli"
+        );
+        assert_eq!(file_artist_credit("Ana - Left. Alone"), "ana");
+
+        let leak = manifest(vec![
+            pair("t1", "Ben & Cy__to__Ana", "tuning", None, None),
+            pair("h1", "Cy__to__Gus", "holdout", None, None),
+        ]);
+        assert!(validate_manifest_partition(&leak).is_err());
+
+        let mut guest = pair("t1", "Ana__to__Ben", "tuning", None, None);
+        guest.track_a_id = Some("ana - six (feat. gus)".to_string());
+        let leak = manifest(vec![
+            guest,
+            pair("h1", "Cy__to__Gus", "holdout", None, None),
+        ]);
+        assert!(validate_manifest_partition(&leak).is_err());
     }
 
     #[test]

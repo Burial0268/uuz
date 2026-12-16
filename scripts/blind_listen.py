@@ -34,10 +34,9 @@ def credits(path):
     artist, sep, title = stem.partition(" - ")
     if not sep or not artist.strip() or not title.strip():
         raise ValueError(f"Expected Artist - Title for {path.name}")
-    guests = re.search(r"\b(?:feat|ft)\.?\s*([^)]+)", title)
-    names = [artist.strip()]
-    if guests:
-        names.extend(re.split(r",|\s+&\s+", guests[1]))
+    guests = re.search(r"\b(?:featuring|feat|ft)\b\.?\s*([^)\]]+)", title)
+    credit = f"{artist},{guests[1]}" if guests else artist
+    names = re.split(r"[,&;、]|\b(?:feat\b\.?|ft\b\.?|featuring\b)", credit)
     return [name.strip() for name in names if name.strip()]
 
 
@@ -93,7 +92,7 @@ def sample(directories, previous, exclude, count, seed):
             digest = sha256(path)
             if digest in blocked_hashes:
                 continue
-            eligible.append((names[0], path.resolve(), digest))
+            eligible.append((", ".join(names), path.resolve(), digest))
             blocked.update(names)
     if 2 * count > len(eligible):
         raise ValueError(f"Requested {count} pairs from {len(eligible)} eligible artists")

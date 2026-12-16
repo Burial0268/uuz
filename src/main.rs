@@ -23,8 +23,8 @@ use uuz::alice::fitness::{
 use uuz::alice::nkd::{NkdDatasetRow, NkdStudentModel, extract_virtual_features};
 use uuz::alice::search::{DeterministicRng, GaParams};
 use uuz::patchouli::corpus::{
-    CorpusManifest, PairManifestEntry, build_pilot_corpus, load_manifest_pairs,
-    normalize_artist_identity, normalize_track_identity, validate_manifest_partition,
+    CorpusManifest, PairManifestEntry, build_pilot_corpus, credited_artists, file_artist_credit,
+    load_manifest_pairs, normalize_track_identity, validate_manifest_partition,
 };
 use uuz::patchouli::report::{
     ComparisonCacheMode, run_compact_ga_ablation, run_simple_comparison, run_stage0_and_stage1,
@@ -310,18 +310,17 @@ fn connected_artist_group_ids(pairs: &[PairManifestEntry]) -> Result<BTreeMap<St
     let mut adjacency: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
     let mut pair_artists: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for pair in pairs {
-        let artists: Vec<String> = pair
+        let sides: Vec<BTreeSet<String>> = pair
             .artist_family
             .split("__to__")
-            .map(str::trim)
-            .filter(|artist| !artist.is_empty())
-            .map(str::to_lowercase)
+            .map(credited_artists)
             .collect();
         ensure!(
-            artists.len() == 2,
+            sides.len() == 2 && sides.iter().all(|names| !names.is_empty()),
             "invalid artist_family for pair {}",
             pair.pair_id
         );
+        let artists: Vec<String> = sides.into_iter().flatten().collect();
         for artist in &artists {
             adjacency.entry(artist.clone()).or_default();
         }
@@ -378,19 +377,20 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn split_for_artist_pair(
-    artist_a: &str,
-    artist_b: &str,
+fn split_for_artists<'a>(
+    artists: impl IntoIterator<Item = &'a String>,
     split_by_artist: &BTreeMap<String, &'static str>,
     split_counts: [usize; 2],
 ) -> Option<&'static str> {
-    let split_a = split_by_artist.get(artist_a).copied();
-    let split_b = split_by_artist.get(artist_b).copied();
-    match (split_a, split_b) {
-        (Some(a), Some(b)) if a != b => None,
-        (Some(a), _) | (_, Some(a)) => Some(a),
-        (None, None) if split_counts[0] <= split_counts[1] => Some("tuning"),
-        (None, None) => Some("holdout"),
+    let used: BTreeSet<&'static str> = artists
+        .into_iter()
+        .filter_map(|artist| split_by_artist.get(artist).copied())
+        .collect();
+    match used.len() {
+        0 if split_counts[0] <= split_counts[1] => Some("tuning"),
+        0 => Some("holdout"),
+        1 => used.first().copied(),
+        _ => None,
     }
 }
 
@@ -596,10 +596,7 @@ fn add_manifest_source_identities(
 ) {
     for pair in &manifest.pairs {
         for artist in pair.artist_family.split("__to__") {
-            let identity = normalize_artist_identity(artist);
-            if !identity.is_empty() {
-                excluded.artists.insert(identity);
-            }
+            excluded.artists.extend(credited_artists(artist));
         }
         for track in [pair.track_a_id.as_deref(), pair.track_b_id.as_deref()]
             .into_iter()
@@ -679,9 +676,9 @@ fn build_stratified_manifest(
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
-            let artist = normalize_artist_identity(stem.split(" - ").next().unwrap_or(&stem));
+            let artists = credited_artists(&file_artist_credit(&stem));
             let track = normalize_track_identity(&stem);
-            if excluded.artists.contains(&artist) || excluded.tracks.contains(&track) {
+            if !excluded.artists.is_disjoint(&artists) || excluded.tracks.contains(&track) {
                 continue;
             }
             // Prefer lossless FLAC over MP3 when both exist for the same track.
@@ -711,6 +708,7 @@ fn build_stratified_manifest(
         path: PathBuf,
         stem: String,
         artist: String,
+        artists: BTreeSet<String>,
         source_sha256: String,
         duration: f32,
         tail_bpm: Option<(f64, f32)>,
@@ -747,8 +745,8 @@ fn build_stratified_manifest(
                             .unwrap_or("unknown")
                             .to_string();
                         let source_sha256 = dec.sha256_hex.clone();
-                        let artist =
-                            normalize_artist_identity(stem.split(" - ").next().unwrap_or(&stem));
+                        let artist = file_artist_credit(&stem);
+                        let artists = credited_artists(&artist);
                         let tail_bpm = an
                             .bpm
                             .as_ref()
@@ -777,6 +775,7 @@ fn build_stratified_manifest(
                             path: path.clone(),
                             stem,
                             artist,
+                            artists,
                             source_sha256,
                             duration: dur,
                             tail_bpm,
@@ -811,7 +810,6 @@ fn build_stratified_manifest(
 
     // Build stratified, artist-disjoint, distinct-track pairs across 5 real-world strata.
     let mut used_tracks: HashSet<usize> = HashSet::new();
-    let mut used_artists: HashSet<String> = HashSet::new();
     let mut split_by_artist: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut split_counts = [0usize; 2];
     let mut selected: Vec<PairManifestEntry> = Vec::new();
@@ -824,7 +822,10 @@ fn build_stratified_manifest(
                     continue;
                 }
                 for j in 0..metas.len() {
-                    if i == j || used_tracks.contains(&j) || metas[i].artist == metas[j].artist {
+                    if i == j
+                        || used_tracks.contains(&j)
+                        || !metas[i].artists.is_disjoint(&metas[j].artists)
+                    {
                         continue;
                     }
                     if let Some(score) = pred(&metas[i], &metas[j]) {
@@ -841,23 +842,23 @@ fn build_stratified_manifest(
                 if used_tracks.contains(&i) || used_tracks.contains(&j) {
                     continue;
                 }
-                let artist_a = &metas[i].artist;
-                let artist_b = &metas[j].artist;
+                let (artists_a, artists_b) = (&metas[i].artists, &metas[j].artists);
+                let artists = artists_a.union(artists_b);
                 let Some(split) =
-                    split_for_artist_pair(artist_a, artist_b, &split_by_artist, split_counts)
+                    split_for_artists(artists.clone(), &split_by_artist, split_counts)
                 else {
                     continue;
                 };
                 // Prefer fresh artists when possible.
-                if used_artists.contains(artist_a) && used_artists.contains(artist_b) {
+                let used = |names: &BTreeSet<String>| {
+                    names.iter().any(|name| split_by_artist.contains_key(name))
+                };
+                if used(artists_a) && used(artists_b) {
                     continue;
                 }
                 used_tracks.insert(i);
                 used_tracks.insert(j);
-                used_artists.insert(artist_a.clone());
-                used_artists.insert(artist_b.clone());
-                split_by_artist.insert(artist_a.clone(), split);
-                split_by_artist.insert(artist_b.clone(), split);
+                split_by_artist.extend(artists.map(|name| (name.clone(), split)));
                 split_counts[usize::from(split == "holdout")] += 1;
                 added += 1;
                 let pid = format!("real_{:02}_{}", selected.len() + 1, stratum);
@@ -1675,7 +1676,7 @@ mod tests {
 
     use super::{
         ExcludedSourceIdentities, add_manifest_source_identities, connected_artist_group_ids,
-        split_for_artist_pair, validate_command, validated_nkd_dataset_splits,
+        split_for_artists, validate_command, validated_nkd_dataset_splits,
     };
     use std::collections::BTreeMap;
     use uuz::patchouli::corpus::{CorpusManifest, PairManifestEntry};
@@ -1724,25 +1725,18 @@ mod tests {
     fn manifest_split_assignment_keeps_connected_artists_in_one_split() {
         let mut split_by_artist = BTreeMap::new();
         let mut counts = [0usize; 2];
+        let mut assign = |names: [&str; 2]| {
+            let names = names.map(str::to_string);
+            let split = split_for_artists(&names, &split_by_artist, counts)?;
+            split_by_artist.extend(names.map(|name| (name, split)));
+            counts[usize::from(split == "holdout")] += 1;
+            Some(split)
+        };
 
-        let first = split_for_artist_pair("alice", "bob", &split_by_artist, counts).unwrap();
-        assert_eq!(first, "tuning");
-        split_by_artist.insert("alice".to_string(), first);
-        split_by_artist.insert("bob".to_string(), first);
-        counts[usize::from(first == "holdout")] += 1;
-
-        let connected = split_for_artist_pair("bob", "carol", &split_by_artist, counts).unwrap();
-        assert_eq!(connected, first);
-        split_by_artist.insert("carol".to_string(), connected);
-        counts[usize::from(connected == "holdout")] += 1;
-
-        let disconnected =
-            split_for_artist_pair("xavier", "yuki", &split_by_artist, counts).unwrap();
-        assert_eq!(disconnected, "holdout");
-        split_by_artist.insert("xavier".to_string(), disconnected);
-        split_by_artist.insert("yuki".to_string(), disconnected);
-
-        assert!(split_for_artist_pair("alice", "xavier", &split_by_artist, counts).is_none());
+        assert_eq!(assign(["alice", "bob"]), Some("tuning"));
+        assert_eq!(assign(["bob", "carol"]), Some("tuning"));
+        assert_eq!(assign(["xavier", "yuki"]), Some("holdout"));
+        assert_eq!(assign(["alice", "xavier"]), None);
     }
 
     #[test]

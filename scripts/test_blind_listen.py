@@ -30,6 +30,11 @@ class ListeningTests(unittest.TestCase):
             self.assertEqual({ab.credits(p)[0] for p in paths}, set("01234567"))
             self.assertNotIn("0 - Title.mp3", [p.name for p in paths])
 
+    def test_credits_name_every_artist(self):
+        for stem, names in [("A, B & C - T", ["a", "b", "c"]), ("A feat. B - T", ["a", "b"]),
+                            ("A - T (feat. B & C)", ["a", "b", "c"]), ("Daft - Punk", ["daft"])]:
+            self.assertEqual(ab.credits(Path(f"{stem}.mp3")), names)
+
     def test_draw_excludes_prior_audio_hashes_across_multiple_directories(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

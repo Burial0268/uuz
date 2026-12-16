@@ -37,6 +37,7 @@ def continuity_rows(pair_id, split="tuning"):
         {
             "analysis_version": "test_v4",
             "fitness_version": "uuz_v7_continuity",
+            "objective_weights": trainer.V7_BASE_WEIGHTS.tolist(),
             "pair_id": pair_id,
             "split": split,
             "features": [0.0] * 20 + [i / 10, 0.0, 0.0, 0.0],
@@ -98,6 +99,7 @@ class DistillationTests(unittest.TestCase):
         b = ("B", "tuning", "eve__to__frank")
         for pairs, error in [
             ([a, b, ("C", "holdout", "Bob__to__dave")], "both tuning and holdout"),
+            ([a, b, ("C", "holdout", "Zoe feat. Bob & Cy__to__dave")], "both tuning and holdout"),
             ([a, ("B", "tuning", "Bob__to__dave")], "two independent tuning artist groups"),
             ([a, ("B", "holdout", "eve__to__frank")], "disagrees with manifest"),
             ([a], "disagrees with manifest"),
@@ -178,7 +180,6 @@ class DistillationTests(unittest.TestCase):
         rows = continuity_rows("A") + continuity_rows("B")
         for row in rows:
             intro = row["features"][20]
-            row["objective_weights"] = trainer.V7_BASE_WEIGHTS.tolist()
             row["teacher_j_uuz"] = float(
                 trainer.V7_BASE_WEIGHTS[0] * 0.3 + trainer.V7_BASE_WEIGHTS[1] * intro
             )
@@ -211,6 +212,7 @@ class DistillationTests(unittest.TestCase):
         v7 = continuity_rows("A") + continuity_rows("B")
         for bad, error in [
             (dict(v7[0], fitness_version="v8"), "unsupported fitness"),
+            ({k: v for k, v in v7[0].items() if k != "objective_weights"}, "without objective_weights"),
             (dict(v7[0], features=[0] * 20), "invalid feature schema"),
             (dict(v7[0], feature_names=["wrong"] * 24), "invalid feature schema"),
             (dict(v7[0], features=[0] * 23 + [float("inf")]), "invalid teacher features"),
