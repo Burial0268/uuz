@@ -51,6 +51,8 @@ struct CliArgs {
     nkd_model: Option<PathBuf>,
     compute_budget_ms: Option<f64>,
     reference_report: Option<PathBuf>,
+    /// Shortest exported clip, in seconds from the start of the fade.
+    min_window_secs: f64,
 }
 
 fn parse_args() -> Result<CliArgs> {
@@ -84,6 +86,7 @@ fn parse_args() -> Result<CliArgs> {
     let mut nkd_model = None;
     let mut compute_budget_ms = None;
     let mut reference_report = None;
+    let mut min_window_secs = 0.0f64;
 
     let mut i = 2;
     while i < args.len() {
@@ -174,6 +177,17 @@ fn parse_args() -> Result<CliArgs> {
                         anyhow::anyhow!("missing --reference-report")
                     })?));
             }
+            "--min-window-secs" => {
+                i += 1;
+                min_window_secs = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("missing --min-window-secs"))?
+                    .parse()?;
+                anyhow::ensure!(
+                    min_window_secs.is_finite() && min_window_secs >= 0.0,
+                    "--min-window-secs must be a finite number of seconds, zero or more"
+                );
+            }
             "--export-blind" => {
                 export_blind = true;
             }
@@ -197,6 +211,7 @@ fn parse_args() -> Result<CliArgs> {
         nkd_model,
         compute_budget_ms,
         reference_report,
+        min_window_secs,
     })
 }
 
@@ -976,6 +991,7 @@ fn main() -> Result<()> {
             &seeds,
             mode,
             &nkd_student,
+            cli.min_window_secs,
             &cli.out_dir,
         )?;
         println!(

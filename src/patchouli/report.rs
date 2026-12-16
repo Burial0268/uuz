@@ -824,6 +824,7 @@ pub fn run_simple_comparison(
     seeds: &[u64],
     mode: CompactFitnessMode,
     nkd_student: &NkdStudentModel,
+    min_window_secs: f64,
     out_dir: &Path,
 ) -> Result<SimpleComparisonReport> {
     ensure!(!seeds.is_empty(), "comparison requires at least one seed");
@@ -1037,7 +1038,8 @@ pub fn run_simple_comparison(
                 fade_frames(&run.best.plan) + tail
             })
             .max()
-            .context("no representative runs for blind export")?;
+            .context("no representative runs for blind export")?
+            .max((min_window_secs * rate).round() as usize);
         let mut arms = Vec::with_capacity(representative.len());
         let mut common_lead = (policy.lead_seconds * rate).round() as usize;
         for (m, run) in representative {

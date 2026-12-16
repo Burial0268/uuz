@@ -3,10 +3,10 @@
 import argparse
 import hashlib
 import json
+import math
 import random
 import re
 import secrets
-import shutil
 import unicodedata
 import wave
 from collections import Counter
@@ -162,49 +162,95 @@ def validate_wav(path, clip):
     return lead, frames
 
 
-def pack(report, manifest, out, methods, seed):
-    data = read(report)
-    pairs = [p["pair_id"] for p in read(manifest)["pairs"]]
-    trials = list(schedule(pairs, methods, seed))
-    if len(set(data["seeds"])) < 10:
+def pcm_sha256(path, start, frames):
+    with wave.open(str(path), "rb") as audio:
+        audio.setpos(start)
+        return hashlib.sha256(audio.readframes(frames)).hexdigest()
+
+
+def cut_wav(source, target, start, frames):
+    with wave.open(str(source), "rb") as audio:
+        audio.setpos(start)
+        params, pcm = audio.getparams(), audio.readframes(frames)
+    with wave.open(str(target), "wb") as audio:
+        audio.setparams(params)
+        audio.writeframes(pcm)
+
+
+def pack(reports, manifest, out, methods, seed):
+    """Compare two methods from one report, or one method from each of two reports."""
+    if len(reports) > 2:
+        raise ValueError("Use one or two reports")
+    data = [read(report) for report in reports]
+    if any(len(set(d["seeds"])) < 10 for d in data):
         raise ValueError("Use at least ten distinct search seeds")
+    if any((d["seeds"], d["budget_b"]) != (data[0]["seeds"], data[0]["budget_b"]) for d in data):
+        raise ValueError("Both reports need the same seeds and render budget")
+    if len(reports) == 2:
+        methods = methods or ["uuz_nkd_heo"] * 2
+        # The folder tells the arms apart, because both reports use the same method names.
+        arms = [f"{r.resolve().parent.name}/{m}" for r, m in zip(reports, methods)]
+    else:
+        methods = arms = methods or ["uuz_nkd_heo", "current_planner"]
+    pairs = [p["pair_id"] for p in read(manifest)["pairs"]]
+    trials = list(schedule(pairs, arms, seed))
     clips = {}
-    for clip in data["blind_clips"]:
-        if clip["method"] not in methods:
-            continue
-        key = clip["pair_id"], clip["method"]
-        if key in clips:
-            raise ValueError(f"Duplicate arm {key}")
-        clips[key] = clip
-    if set(clips) != {(pair, m) for pair in pairs for m in methods}:
+    for i, (arm, method) in enumerate(zip(arms, methods)):
+        source = i if len(reports) == 2 else 0
+        for clip in data[source]["blind_clips"]:
+            if clip["method"] != method:
+                continue
+            key = clip["pair_id"], arm
+            if key in clips:
+                raise ValueError(f"Duplicate arm {key}")
+            clips[key] = dict(clip, path=reports[source].parent / clip["wav_path"])
+    if set(clips) != {(pair, arm) for pair in pairs for arm in arms}:
         raise ValueError("Report does not cover exactly the requested manifest and arms")
+    identical = set()
+    missing = 0
     for pair in pairs:
-        windows = set()
-        for m in methods:
-            clip = clips[pair, m]
-            windows.add(validate_wav(report.parent / clip["wav_path"], clip))
-        if len(windows) != 1:
+        both = [clips[pair, arm] for arm in arms]
+        windows = [validate_wav(clip["path"], clip) for clip in both]
+        if len(reports) == 1 and len(set(windows)) != 1:
             raise ValueError(f"Different pre-context or duration for {pair}")
+        lead = min(w[0] for w in windows)
+        after = min(frames - w_lead for w_lead, frames in windows)
+        if len(reports) == 2:
+            # Both clips end at least 6 s after the longer of the two fades.
+            needed = max(round(clip["fade_secs"] * 48000) for clip in both) + 6 * 48000
+            if after < needed:
+                missing = max(missing, needed)
+            after = needed
+        for clip, (w_lead, _) in zip(both, windows):
+            clip["cut"] = w_lead - lead, lead + after
+        if len({pcm_sha256(clip["path"], *clip["cut"]) for clip in both}) == 1:
+            identical.add(pair)
+    if missing:
+        raise ValueError("Clips are too short to compare. Run paper-bench for both reports with "
+                         f"--min-window-secs {math.ceil(missing / 48000)} or more")
 
     public = out / "listen"
     (public / "clips").mkdir(parents=True)
     session = dict(id=secrets.token_hex(8), trials=[])
     for trial in trials:
         trial["id"] = secrets.token_hex(8)
+        trial["identical"] = trial["pair"] in identical
         item = dict(id=trial["id"])
         for side in ("a", "b"):
             clip = clips[trial["pair"], trial[side]]
             # Give repeats new file names, too. No labels, plans or scores enter the player.
             item[side] = f"clips/clip_{secrets.token_hex(8)}.wav"
-            shutil.copyfile(report.parent / clip["wav_path"], public / item[side])
+            cut_wav(clip["path"], public / item[side], *clip["cut"])
         session["trials"].append(item)
-    write(out / "key.json", dict(session=session["id"], seed=seed, methods=methods,
-                                 report_sha256=sha256(report), trials=trials))
+    write(out / "key.json", dict(session=session["id"], seed=seed, methods=arms,
+                                 report_sha256=[sha256(r) for r in reports], trials=trials))
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     (public / "index.html").write_text(
         template.replace("__SESSION_JSON__", json.dumps(session)), encoding="utf-8"
     )
     print(f"{len(trials)} trials ready at {public / 'index.html'}")
+    if identical:
+        print(f"{len(identical)} pairs sound identical in both arms and will not count as votes")
 
 
 def score(key, ballot):
@@ -220,12 +266,16 @@ def score(key, ballot):
         if choice not in ("a", "b", "tie"):
             raise ValueError("Incomplete or invalid ballot")
         decision = "tie" if choice == "tie" else trial[choice]
-        if trial["repeat"]:
+        if trial.get("identical"):
+            # Nothing to prefer, so neither a vote nor a consistency check.
+            primary[trial["pair"]] = "identical"
+        elif trial["repeat"]:
             consistent.append(decision == primary[trial["pair"]])
         else:
             primary[trial["pair"]] = decision
     counts = Counter(primary.values())
     return dict(preferences={m: counts[m] for m in [*key["methods"], "tie"]},
+                identical_pairs=counts["identical"],
                 repeat_agreements=sum(consistent), repeat_count=len(consistent), by_pair=primary)
 
 
@@ -238,9 +288,11 @@ def main():
     draw.add_argument("--exclude-artist", action="append", default=[])
     draw.add_argument("--pairs", type=int, default=8)
     build = sub.add_parser("pack")
-    build.add_argument("--report", type=Path, required=True)
+    build.add_argument("--report", type=Path, required=True, action="append",
+                       help="repeat to compare two reports, such as v7 and v6")
     build.add_argument("--manifest", type=Path, required=True)
-    build.add_argument("--methods", nargs=2, default=["uuz_nkd_heo", "current_planner"])
+    build.add_argument("--methods", nargs=2,
+                       help="two methods of one report, or one method for each report")
     for cmd in (draw, build):
         cmd.add_argument("--seed", type=int, default=secrets.randbits(48))
         cmd.add_argument("--out", type=Path, required=True)
