@@ -382,6 +382,9 @@ fn segment_filters(
 
 pub struct OfflineMixResult {
     pub pcm: Vec<f32>,
+    /// The fade window of each deck before the limiter, if requested. A includes its echo.
+    pub a_only: Vec<f32>,
+    pub b_only: Vec<f32>,
     pub rendered_frames: usize,
     pub outgoing_frames_consumed: usize,
     pub incoming_frames_consumed: usize,
@@ -402,10 +405,11 @@ pub fn render_offline_mix(
     fade_frames: usize,
     tail_frames: usize,
     params: CrossfadeParams,
-    enable_limiter: bool,
+    isolate_fade: bool,
 ) -> OfflineMixResult {
     let total_frames = lead_frames + fade_frames + tail_frames;
     let mut out = Vec::with_capacity(total_frames * channels);
+    let (mut a_only, mut b_only) = (Vec::new(), Vec::new());
     let mut a_pos = 0usize; // in frames
     let mut b_pos = 0usize; // in frames
     let a_total = outgoing_pcm.len() / channels;
@@ -425,6 +429,8 @@ pub fn render_offline_mix(
         return OfflineMixResult {
             rendered_frames: out.len() / channels,
             pcm: out,
+            a_only,
+            b_only,
             outgoing_frames_consumed: a_pos,
             incoming_frames_consumed: b_pos,
             limiter_max_reduction_db: 0.0,
@@ -443,23 +449,21 @@ pub fn render_offline_mix(
         .echo
         .and_then(|e| EchoRuntime::new(e, sample_rate, channels, &mut echo_line));
 
-    let mut limiter = if enable_limiter {
-        Some(LimiterRuntime::new(
-            LimiterConfig {
-                enabled: true,
-                threshold_db: OVERLAP_LIMIT_DB,
-                ceiling_db: OVERLAP_LIMIT_DB,
-                release_ms: OVERLAP_LIMIT_RELEASE_MS,
-            },
-            sample_rate as f32,
-        ))
-    } else {
-        None
-    };
+    let mut limiter = LimiterRuntime::new(
+        LimiterConfig {
+            enabled: true,
+            threshold_db: OVERLAP_LIMIT_DB,
+            ceiling_db: OVERLAP_LIMIT_DB,
+            release_ms: OVERLAP_LIMIT_RELEASE_MS,
+        },
+        sample_rate as f32,
+    );
 
     let mut filter_state = [[[BiquadState::default(); 3]; BASS_SWAP_MAX_CHANNELS]; 2];
     let mut elapsed_frames = 0usize;
     let fade_total = fade_frames.max(1);
+    let mut seg_a = vec![0.0f32; CROSSFADE_RAMP_FRAMES * channels];
+    let mut seg_b = seg_a.clone();
 
     while elapsed_frames < fade_frames {
         let seg = (fade_frames - elapsed_frames).min(CROSSFADE_RAMP_FRAMES);
@@ -473,54 +477,56 @@ pub fn render_offline_mix(
         let mid_p = 0.5 * (p0 + p1);
         let (stages, out_coeffs, in_coeffs) = segment_filters(params, mid_p, sample_rate as f32);
 
-        let seg_start = out.len();
-        for f in 0..seg {
-            let og = out_g0 + out_step * f as f32;
-            let ig = in_g0 + in_step * f as f32;
-            let has_a = a_pos < a_total;
-            let has_b = b_pos < b_total;
-            for c in 0..channels {
-                let mut sa = if has_a {
-                    outgoing_pcm[a_pos * channels + c]
-                } else {
-                    0.0
-                };
-                let mut sb = if has_b {
-                    incoming_pcm[b_pos * channels + c]
-                } else {
-                    0.0
-                };
-                if stages > 0 && c < BASS_SWAP_MAX_CHANNELS {
-                    for s in 0..stages {
-                        if !out_coeffs[s].is_identity() {
-                            sa = filter_state[0][c][s].process(out_coeffs[s], sa);
-                        }
-                        if !in_coeffs[s].is_identity() {
-                            sb = filter_state[1][c][s].process(in_coeffs[s], sb);
-                        }
+        // A deck that has run out continues as silence, so that its filters ring out.
+        let mut load = |deck: &mut Vec<f32>, pcm: &[f32], pos: &mut usize, side: usize| {
+            let frames = seg.min(pcm.len() / channels - *pos);
+            deck.clear();
+            deck.extend_from_slice(&pcm[*pos * channels..(*pos + frames) * channels]);
+            deck.resize(seg * channels, 0.0);
+            *pos += frames;
+            let coeffs = [&out_coeffs, &in_coeffs][side];
+            for (s, coeffs) in coeffs[..stages].iter().enumerate() {
+                if coeffs.is_identity() {
+                    continue;
+                }
+                for c in 0..channels.min(BASS_SWAP_MAX_CHANNELS) {
+                    let state = &mut filter_state[side][c][s];
+                    for sample in deck.iter_mut().skip(c).step_by(channels) {
+                        *sample = state.process(*coeffs, *sample);
                     }
                 }
-                let a_scaled = sa * og;
-                let wet = if let Some(ref mut e) = echo {
-                    e.tap(&mut echo_line, c, a_scaled)
-                } else {
-                    0.0
+            }
+        };
+        load(&mut seg_a, outgoing_pcm, &mut a_pos, 0);
+        load(&mut seg_b, incoming_pcm, &mut b_pos, 1);
+
+        let seg_start = out.len();
+        for (f, (a, b)) in seg_a
+            .chunks_exact_mut(channels)
+            .zip(seg_b.chunks_exact_mut(channels))
+            .enumerate()
+        {
+            let og = out_g0 + out_step * f as f32;
+            let ig = in_g0 + in_step * f as f32;
+            for (c, (a, b)) in a.iter_mut().zip(b).enumerate() {
+                *a *= og;
+                *b *= ig;
+                let wet = match echo {
+                    Some(ref mut e) => e.tap(&mut echo_line, c, *a),
+                    None => 0.0,
                 };
-                out.push(a_scaled + sb * ig + wet);
+                out.push(*a + *b + wet);
+                *a += wet;
             }
-            if has_a {
-                a_pos += 1;
-            }
-            if has_b {
-                b_pos += 1;
-            }
+        }
+        if isolate_fade {
+            a_only.extend_from_slice(&seg_a);
+            b_only.extend_from_slice(&seg_b);
         }
         if echo.as_ref().is_some_and(EchoRuntime::done) {
             echo = None;
         }
-        if let Some(ref mut lim) = limiter {
-            lim.process_interleaved(&mut out[seg_start..], channels);
-        }
+        limiter.process_interleaved(&mut out[seg_start..], channels);
         elapsed_frames += seg;
     }
 
@@ -546,26 +552,22 @@ pub fn render_offline_mix(
         if echo.as_ref().is_some_and(EchoRuntime::done) {
             echo = None;
         }
-        if let Some(ref mut lim) = limiter {
-            lim.release_interleaved(&mut out[seg_start..], channels);
-            if lim.gain >= 0.9999 {
-                // Keep stats recorded; just stop scaling once recovered.
-                lim.gain = 1.0;
-            }
+        limiter.release_interleaved(&mut out[seg_start..], channels);
+        if limiter.gain >= 0.9999 {
+            // Keep stats recorded; just stop scaling once recovered.
+            limiter.gain = 1.0;
         }
         tail_done += seg;
     }
 
-    let (limiter_max_reduction_db, limiter_active_ratio) = limiter
-        .map(|l| (l.max_reduction_db(), l.active_ratio()))
-        .unwrap_or((0.0, 0.0));
-
     OfflineMixResult {
         rendered_frames: out.len() / channels,
         pcm: out,
+        a_only,
+        b_only,
         outgoing_frames_consumed: a_pos,
         incoming_frames_consumed: b_pos,
-        limiter_max_reduction_db,
-        limiter_active_ratio,
+        limiter_max_reduction_db: limiter.max_reduction_db(),
+        limiter_active_ratio: limiter.active_ratio(),
     }
 }

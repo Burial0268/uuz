@@ -113,6 +113,7 @@ impl MarisaFramework {
         let policy = ContextPolicy {
             keep_pcm: false,
             render_isolated_decks: true,
+            hash_pcm: false,
             ..ContextPolicy::default()
         };
         run_simple_method(

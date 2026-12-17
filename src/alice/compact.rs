@@ -34,7 +34,7 @@ use crate::patchouli::cache::{CachedRenderEntry, RenderCache, RenderCacheKey};
 use crate::reimu::mixer::FadeStyle;
 use crate::reimu::renderer::{
     ANALYSIS_VERSION, ContextPolicy, PreparedPairSources, RENDERER_VERSION, RenderMetrics,
-    RenderStatus, render_candidate,
+    RenderStatus, render_candidate_with,
 };
 use crate::sakuya::beat_plan::MIX_STABILITY;
 use crate::yukari::folia::{ends_of, plan_folia_simple, plan_folia_splayer_hybrid};
@@ -425,7 +425,8 @@ fn eval_plan_cached(
         };
     }
     let render_started = Instant::now();
-    let rendered = render_candidate(sources, plan, sources.format, policy);
+    let rendered =
+        render_candidate_with(sources, plan, sources.format, policy, &mut cache.stretches);
     let elapsed_render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
     render_ms.set(render_ms.get() + elapsed_render_ms);
     cache.record_render(

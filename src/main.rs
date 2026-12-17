@@ -30,7 +30,9 @@ use uuz::patchouli::report::{
     ComparisonCacheMode, run_compact_ga_ablation, run_simple_comparison, run_stage0_and_stage1,
     run_stage2_benchmark,
 };
-use uuz::reimu::renderer::{ANALYSIS_VERSION, ContextPolicy, OutputFormat, render_candidate};
+use uuz::reimu::renderer::{
+    ANALYSIS_VERSION, ContextPolicy, OutputFormat, StretchCache, render_candidate_with,
+};
 use uuz::reimu::resample::{decode_audio_file, to_mono};
 use uuz::reimu::types::AutoMixConfig;
 use uuz::sakuya::beat_plan::{MIX_STABILITY, PLACE_STABILITY};
@@ -1195,6 +1197,7 @@ fn main() -> Result<()> {
         let policy = ContextPolicy {
             keep_pcm: false,
             render_isolated_decks: true,
+            hash_pcm: false,
             ..ContextPolicy::default()
         };
         println!(
@@ -1250,6 +1253,7 @@ fn main() -> Result<()> {
                             }
                         }
                         let mut rows = Vec::with_capacity(picked.len());
+                        let mut stretches = StretchCache::default();
                         for c in picked {
                             let mut feats = extract_virtual_features(
                                 &c.plan,
@@ -1259,7 +1263,13 @@ fn main() -> Result<()> {
                                 ctx.effective_end,
                             )
                             .to_vec();
-                            let rendered = render_candidate(pair, &c.plan, format, policy);
+                            let rendered = render_candidate_with(
+                                pair,
+                                &c.plan,
+                                format,
+                                policy,
+                                &mut stretches,
+                            );
                             let bd = evaluate_uuz_fitness_v6(
                                 &rendered.plan_snapshot,
                                 &c.pair_score,

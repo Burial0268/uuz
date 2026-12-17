@@ -93,6 +93,8 @@ With v7, `uuz_nkd_heo` does not always return the plan with the lowest J7. It pr
 
 Each method and seed starts with an empty render cache. Pairs run in parallel, so compare speed by `thread_cpu_ms`, not by `total_wall_ms`. Reports made before 17 December 2026 shared one cache between methods, and their times are not comparable.
 
+Within one search, candidates that need the same stretched audio share it. Commit `1a75ccd` and earlier versions stretched it again for every candidate, so their times and `--compute-ms` results are not comparable with later ones. Results with only a render budget are.
+
 ## Judges
 
 ### Eval v2: waveform score

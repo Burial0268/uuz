@@ -1,7 +1,9 @@
 //! Stage 2: Offline true candidate renderer, safety hard gates, acoustic diagnostics,
 //! WAV export, and content-addressed render cache.
 
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use rustfft::{FftPlanner, num_complex::Complex};
@@ -47,10 +49,12 @@ pub struct ContextPolicy {
     /// Optional fixed total clip duration (seconds) for common blind-listening clips;
     /// shorter transitions are padded with steady B playback, never silence or re-normalized.
     pub target_total_seconds: Option<f64>,
-    /// Whether to compute per-deck isolated stems (needed for band clash metrics and WAV export).
+    /// Whether to compute per-deck isolated stems (needed for band clash metrics).
     pub render_isolated_decks: bool,
     /// Whether to retain full PCM in the returned `RenderedCandidate` (false saves RAM in batch search).
     pub keep_pcm: bool,
+    /// Whether to fill `RenderMetrics::pcm_sha256`, which only reports use.
+    pub hash_pcm: bool,
 }
 
 impl Default for ContextPolicy {
@@ -61,6 +65,7 @@ impl Default for ContextPolicy {
             target_total_seconds: None,
             render_isolated_decks: true,
             keep_pcm: false,
+            hash_pcm: true,
         }
     }
 }
@@ -145,20 +150,15 @@ impl PreparedPairSources {
         format: OutputFormat,
     ) -> Result<Self> {
         // Unify both tracks through SPlayer's real PolyphaseResampler + channel mix matrix.
-        let a_pcm = convert_pcm_format(
-            a_raw,
-            a_rate,
-            a_channels,
-            format.sample_rate,
-            format.channels,
-        )?;
-        let b_pcm = convert_pcm_format(
-            b_raw,
-            b_rate,
-            b_channels,
-            format.sample_rate,
-            format.channels,
-        )?;
+        let convert = |raw, rate, channels| {
+            convert_pcm_format(raw, rate, channels, format.sample_rate, format.channels)
+        };
+        let (a_pcm, b_pcm) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| convert(a_raw, a_rate, a_channels));
+            let b = convert(b_raw, b_rate, b_channels);
+            (a.join().expect("track A conversion panicked"), b)
+        });
+        let (a_pcm, b_pcm) = (a_pcm?, b_pcm?);
 
         if a_pcm.is_empty() || b_pcm.is_empty() {
             bail!("converted PCM is empty");
@@ -281,20 +281,197 @@ pub struct RenderMetrics {
 #[derive(Debug, Clone)]
 pub struct RenderedCandidate {
     pub pcm: Option<Vec<f32>>,
-    pub a_only_pcm: Option<Vec<f32>>,
-    pub b_only_pcm: Option<Vec<f32>>,
     pub plan_snapshot: CrossfadePlan,
     pub metrics: RenderMetrics,
     pub status: RenderStatus,
 }
 
-/// Renders an explicit `decoded_plan` through SPlayer's real `AutoMixStretch` + `render_offline_mix`.
-/// Never calls `plan_for_pair` internally; never zero-pads insufficient source PCM as success.
+/// Stretched audio kept for later renders that use the same cue, tempo and span.
+/// Stretching is most of the cost of a beat-matched render, and a search repeats it often.
+#[derive(Default)]
+pub struct StretchCache(VecDeque<(StretchKey, Arc<Stretched>)>);
+
+#[derive(PartialEq)]
+struct StretchKey {
+    source: String,
+    format: OutputFormat,
+    incoming: bool,
+    from_frame: usize,
+    rate_bits: u64,
+    ramp_frames: usize,
+    fade_at_frame: usize,
+}
+
+struct Stretched {
+    pcm: Vec<f32>,
+    /// Source frame where the stretched part ends.
+    end_frame: usize,
+    /// The original audio continues after `end_frame`, however far the request goes.
+    open_ended: bool,
+    /// Length of the part before the fade.
+    lead_frames: Option<usize>,
+}
+
+const STRETCH_CHUNK_FRAMES: usize = 512;
+
+impl StretchCache {
+    /// Bounds memory. A few seconds of stretched stereo audio take a few megabytes.
+    const CAPACITY: usize = 12;
+
+    fn get_or(
+        &mut self,
+        key: StretchKey,
+        end_frame: usize,
+        stretch: impl FnOnce() -> Stretched,
+    ) -> Arc<Stretched> {
+        let reusable =
+            |s: &Stretched| s.end_frame == end_frame || (s.open_ended && s.end_frame < end_frame);
+        if let Some((_, hit)) = self.0.iter().find(|(k, s)| *k == key && reusable(s)) {
+            return hit.clone();
+        }
+        let fresh = Arc::new(stretch());
+        if self.0.len() == Self::CAPACITY {
+            self.0.pop_front();
+        }
+        self.0.push_back((key, fresh.clone()));
+        fresh
+    }
+
+    /// Track A from `from_frame` to `end_frame`, ramped to the plan's tempo.
+    fn outgoing(
+        &mut self,
+        sources: &PreparedPairSources,
+        plan: &CrossfadePlan,
+        from_frame: usize,
+        end_frame: usize,
+    ) -> Arc<Stretched> {
+        let OutputFormat {
+            sample_rate,
+            channels,
+        } = sources.format;
+        let rate = f64::from(sample_rate);
+        let ramp_secs = plan
+            .tempo_ramp
+            .map_or(0.0, |(from, to)| (to - from).max(0.0));
+        let ramp_frames = (ramp_secs * rate) as usize;
+        let fade_at_frame = (plan.start_time.max(0.0) * rate).round() as usize;
+        let key = StretchKey {
+            source: sources.source_a_hash.clone(),
+            format: sources.format,
+            incoming: false,
+            from_frame,
+            rate_bits: plan.outgoing_rate.to_bits(),
+            ramp_frames,
+            fade_at_frame,
+        };
+        self.get_or(key, end_frame, || {
+            let mut processor =
+                AutoMixStretch::new(channels as u16, sample_rate, plan.outgoing_rate)
+                    .ramping(ramp_frames);
+            let mut pcm = Vec::with_capacity((end_frame - from_frame + 4096) * channels);
+            let mut source_samples = from_frame * channels;
+            let mut lead_frames = None;
+            for chunk in sources.a_pcm[from_frame * channels..end_frame * channels]
+                .chunks(STRETCH_CHUNK_FRAMES * channels)
+            {
+                source_samples += processor.process(chunk, &mut pcm) as usize;
+                if source_samples < fade_at_frame * channels {
+                    lead_frames = Some(pcm.len() / channels);
+                }
+            }
+            processor.flush(&mut pcm);
+            Stretched {
+                pcm,
+                end_frame,
+                open_ended: false,
+                lead_frames,
+            }
+        })
+    }
+
+    /// Track B from `from_frame`, gliding back to its own tempo over the overlap.
+    fn incoming(
+        &mut self,
+        sources: &PreparedPairSources,
+        plan: &CrossfadePlan,
+        from_frame: usize,
+        end_frame: usize,
+    ) -> Arc<Stretched> {
+        let OutputFormat {
+            sample_rate,
+            channels,
+        } = sources.format;
+        let ramp_frames = (plan.incoming_span() * f64::from(sample_rate)) as usize;
+        let key = StretchKey {
+            source: sources.source_b_hash.clone(),
+            format: sources.format,
+            incoming: true,
+            from_frame,
+            rate_bits: plan.incoming_rate.to_bits(),
+            ramp_frames,
+            fade_at_frame: from_frame,
+        };
+        self.get_or(key, end_frame, || {
+            let mut processor = AutoMixStretch::entry(
+                channels as u16,
+                sample_rate,
+                plan.incoming_rate,
+                ramp_frames,
+            );
+            let mut pcm = Vec::new();
+            let mut at = from_frame;
+            for chunk in sources.b_pcm[from_frame * channels..end_frame * channels]
+                .chunks(STRETCH_CHUNK_FRAMES * channels)
+            {
+                at += chunk.len() / channels;
+                if processor.settled() {
+                    processor.retire(chunk, &mut pcm);
+                    return Stretched {
+                        pcm,
+                        end_frame: at,
+                        // A shorter last chunk would have joined differently with more audio.
+                        open_ended: chunk.len() == STRETCH_CHUNK_FRAMES * channels,
+                        lead_frames: None,
+                    };
+                }
+                processor.process(chunk, &mut pcm);
+            }
+            processor.flush(&mut pcm);
+            Stretched {
+                pcm,
+                end_frame,
+                open_ended: false,
+                lead_frames: None,
+            }
+        })
+    }
+}
+
+/// Renders one candidate on its own. Searches use `render_candidate_with` to share work.
 pub fn render_candidate(
     sources: &PreparedPairSources,
     decoded_plan: &CrossfadePlan,
     format: OutputFormat,
     context_policy: ContextPolicy,
+) -> RenderedCandidate {
+    let mut stretches = StretchCache::default();
+    render_candidate_with(
+        sources,
+        decoded_plan,
+        format,
+        context_policy,
+        &mut stretches,
+    )
+}
+
+/// Renders an explicit `decoded_plan` through SPlayer's real `AutoMixStretch` + `render_offline_mix`.
+/// Never calls `plan_for_pair` internally; never zero-pads insufficient source PCM as success.
+pub fn render_candidate_with(
+    sources: &PreparedPairSources,
+    decoded_plan: &CrossfadePlan,
+    format: OutputFormat,
+    context_policy: ContextPolicy,
+    stretches: &mut StretchCache,
 ) -> RenderedCandidate {
     assert_eq!(
         sources.format, format,
@@ -362,64 +539,28 @@ pub fn render_candidate(
 
     // Prepare deck A stream (only slice the region needed around [a_from_frame..a_end_slice] for speed!).
     let a_from_sample = a_from_frame * channels;
-    let b_from_sample = b_from_frame * channels;
     let mut lead_frames = frame_of(lead_secs);
 
+    let a_end_frame = (a_needed_end + rate as usize).min(a_total_frames);
     let a_deck: Vec<f32> = if (plan.outgoing_rate - 1.0).abs() > 1e-6 {
-        let (ramp_from, ramp_dur) = plan
-            .tempo_ramp
-            .map_or((plan.start_time, 0.0), |(from, to)| {
-                (from, (to - from).max(0.0))
-            });
+        let ramp_from = plan.tempo_ramp.map_or(plan.start_time, |(from, _)| from);
         let split_frame = frame_of(ramp_from).max(a_from_frame).min(a_total_frames);
-        let stretch_end_frame = (a_needed_end + rate as usize).min(a_total_frames);
-        let mut processor = AutoMixStretch::new(channels as u16, rate, plan.outgoing_rate)
-            .ramping((ramp_dur * f64::from(rate)) as usize);
-        let mut out = sources.a_pcm[a_from_sample..split_frame * channels].to_vec();
-        let mut source_samples = split_frame * channels;
-        let fade_at_sample = frame_of(plan.start_time) * channels;
-        for chunk in sources.a_pcm[split_frame * channels..stretch_end_frame * channels]
-            .chunks(512 * channels)
-        {
-            source_samples += processor.process(chunk, &mut out) as usize;
-            if source_samples < fade_at_sample {
-                lead_frames = out.len() / channels;
-            }
+        let stretched = stretches.outgoing(sources, &plan, split_frame, a_end_frame);
+        if let Some(frames) = stretched.lead_frames {
+            lead_frames = split_frame - a_from_frame + frames;
         }
-        processor.flush(&mut out);
-        out
+        [
+            &sources.a_pcm[a_from_sample..split_frame * channels],
+            &stretched.pcm,
+        ]
+        .concat()
     } else {
-        let end_sample = (a_needed_end + rate as usize).min(a_total_frames) * channels;
-        sources.a_pcm[a_from_sample..end_sample].to_vec()
+        sources.a_pcm[a_from_sample..a_end_frame * channels].to_vec()
     };
 
     // Prepare deck B stream.
-    let b_slice_end_frame = (b_needed_end + rate as usize).min(b_total_frames);
-    let b_deck: Vec<f32> = if (plan.incoming_rate - 1.0).abs() > 1e-6 {
-        let frames = (plan.incoming_span() * f64::from(rate)) as usize;
-        let mut processor =
-            AutoMixStretch::entry(channels as u16, rate, plan.incoming_rate, frames);
-        let mut out = Vec::with_capacity((b_slice_end_frame - b_from_frame + 2048) * channels);
-        let mut retired = false;
-        for chunk in
-            sources.b_pcm[b_from_sample..b_slice_end_frame * channels].chunks(512 * channels)
-        {
-            if retired {
-                out.extend_from_slice(chunk);
-            } else if processor.settled() {
-                processor.retire(chunk, &mut out);
-                retired = true;
-            } else {
-                processor.process(chunk, &mut out);
-            }
-        }
-        if !retired {
-            processor.flush(&mut out);
-        }
-        out
-    } else {
-        sources.b_pcm[b_from_sample..b_slice_end_frame * channels].to_vec()
-    };
+    let b_end_frame = (b_needed_end + rate as usize).min(b_total_frames);
+    let b_deck = incoming_deck(sources, &plan, b_from_frame, b_end_frame, stretches);
 
     let mix_res = render_offline_mix(
         &a_deck,
@@ -430,52 +571,11 @@ pub fn render_candidate(
         fade_frames,
         tail_frames,
         params,
-        true,
+        context_policy.render_isolated_decks,
     );
-
-    let (a_only_fade, b_only_fade) = if context_policy.render_isolated_decks {
-        // Only the fade window is needed for per-band deck clash metrics unless keep_pcm is requested.
-        let (iso_lead, iso_tail) = if context_policy.keep_pcm {
-            (lead_frames, tail_frames)
-        } else {
-            (0, 0)
-        };
-        let a_slice = if context_policy.keep_pcm {
-            &a_deck[..]
-        } else {
-            &a_deck[(lead_frames * channels).min(a_deck.len())..]
-        };
-        let b_slice = &b_deck[..];
-        let silent_b =
-            vec![0.0f32; (fade_frames + iso_tail).min(b_slice.len() / channels) * channels];
-        let silent_a =
-            vec![0.0f32; (iso_lead + fade_frames).min(a_slice.len() / channels) * channels];
-        let a_only = render_offline_mix(
-            a_slice,
-            &silent_b,
-            rate,
-            channels,
-            iso_lead,
-            fade_frames,
-            iso_tail,
-            params,
-            false,
-        );
-        let b_only = render_offline_mix(
-            &silent_a,
-            b_slice,
-            rate,
-            channels,
-            iso_lead,
-            fade_frames,
-            iso_tail,
-            params,
-            false,
-        );
-        (Some(a_only.pcm), Some(b_only.pcm))
-    } else {
-        (None, None)
-    };
+    let isolated_fade = context_policy
+        .render_isolated_decks
+        .then_some((&mix_res.a_only[..], &mix_res.b_only[..]));
 
     // ─── Safety hard gates ───────────────────────────────────────────
     let expected_total_frames = lead_frames + fade_frames + tail_frames;
@@ -581,18 +681,14 @@ pub fn render_candidate(
     }
 
     let (low_clash_secs, mid_clash_secs, high_clash_secs) =
-        if let (Some(a_pcm), Some(b_pcm)) = (a_only_fade.as_deref(), b_only_fade.as_deref()) {
-            let a_l = band_levels(a_pcm, rate, channels, window);
-            let b_l = band_levels(b_pcm, rate, channels, window);
-            let (iso_start, iso_end) = if context_policy.keep_pcm {
-                (start_w, end_w.min(a_l.len()).min(b_l.len()))
-            } else {
-                (0, a_l.len().min(b_l.len()))
-            };
+        if let Some((a_fade, b_fade)) = isolated_fade {
+            let a_l = band_levels(a_fade, rate, channels, window);
+            let b_l = band_levels(b_fade, rate, channels, window);
             let clash = |band: usize| -> f32 {
-                (iso_start..iso_end)
-                    .filter(|&w| {
-                        let (x, y) = (a_l[w][band], b_l[w][band]);
+                a_l.iter()
+                    .zip(&b_l)
+                    .filter(|(a, b)| {
+                        let (x, y) = (a[band], b[band]);
                         x > -50.0 && y > -50.0 && (x - y).abs() < 6.0
                     })
                     .count() as f32
@@ -618,23 +714,12 @@ pub fn render_candidate(
         compute_beat_phase_error(&plan, &sources.analysis_a, &sources.analysis_b);
 
     // Pure-DSP music-theory rendered audits (0 MB ML):
-    // Slice the active fade region of isolated stems if keep_pcm included lead/tail.
     let (
         rendered_harmonic_clash,
         rendered_groove_alignment,
         rendered_groove_active,
         rendered_lead_clash,
-    ) = if let (Some(a_pcm), Some(b_pcm)) = (a_only_fade.as_deref(), b_only_fade.as_deref()) {
-        let (a_fade, b_fade) = if context_policy.keep_pcm {
-            let s0 = (lead_frames * channels).min(a_pcm.len()).min(b_pcm.len());
-            let s1 = ((lead_frames + fade_frames) * channels)
-                .min(a_pcm.len())
-                .min(b_pcm.len());
-            (&a_pcm[s0..s1], &b_pcm[s0..s1])
-        } else {
-            let len = a_pcm.len().min(b_pcm.len());
-            (&a_pcm[..len], &b_pcm[..len])
-        };
+    ) = if let Some((a_fade, b_fade)) = isolated_fade {
         let h_clash = compute_rendered_harmonic_clash(a_fade, b_fade, rate, channels);
         let (g_align, g_active) = compute_rendered_groove_alignment(a_fade, b_fade, rate, channels);
         let l_clash = compute_rendered_lead_clash(a_fade, b_fade, rate, channels);
@@ -652,7 +737,11 @@ pub fn render_candidate(
     let texture_opening_score =
         compute_texture_opening_score(&plan, &sources.analysis_a, &sources.analysis_b);
 
-    let pcm_sha256 = sha256_f32_hex(&mix_res.pcm);
+    let pcm_sha256 = if context_policy.hash_pcm {
+        sha256_f32_hex(&mix_res.pcm)
+    } else {
+        String::new()
+    };
 
     let status = if safety_passed {
         RenderStatus::Ok
@@ -715,19 +804,32 @@ pub fn render_candidate(
 
     RenderedCandidate {
         pcm: context_policy.keep_pcm.then_some(mix_res.pcm),
-        a_only_pcm: context_policy.keep_pcm.then_some(a_only_fade).flatten(),
-        b_only_pcm: context_policy.keep_pcm.then_some(b_only_fade).flatten(),
         plan_snapshot: plan,
         metrics,
         status,
     }
 }
 
+/// Track B from `from_frame` to `end_frame`, with the overlap stretched if the plan asks for it.
+fn incoming_deck(
+    sources: &PreparedPairSources,
+    plan: &CrossfadePlan,
+    from_frame: usize,
+    end_frame: usize,
+    stretches: &mut StretchCache,
+) -> Vec<f32> {
+    let channels = sources.format.channels;
+    let raw = |from: usize| &sources.b_pcm[from * channels..end_frame * channels];
+    if (plan.incoming_rate - 1.0).abs() <= 1e-6 {
+        return raw(from_frame).to_vec();
+    }
+    let stretched = stretches.incoming(sources, plan, from_frame, end_frame);
+    [&stretched.pcm, raw(stretched.end_frame)].concat()
+}
+
 fn failed_render(plan: CrossfadePlan, reason: String) -> RenderedCandidate {
     RenderedCandidate {
         pcm: None,
-        a_only_pcm: None,
-        b_only_pcm: None,
         plan_snapshot: plan,
         metrics: RenderMetrics {
             version: METRICS_VERSION.to_string(),
@@ -1305,7 +1407,6 @@ pub struct FullMixRender {
     pub tail_frames: usize,
     pub total_frames: usize,
     pub limiter_max_reduction_db: f32,
-    pub pcm_sha256: String,
     pub plan_snapshot: CrossfadePlan,
 }
 
@@ -1317,6 +1418,7 @@ pub fn render_full_mix(
     sources: &PreparedPairSources,
     decoded_plan: &CrossfadePlan,
     format: OutputFormat,
+    stretches: &mut StretchCache,
 ) -> Result<FullMixRender> {
     if sources.format != format {
         bail!(
@@ -1394,61 +1496,21 @@ pub fn render_full_mix(
 
     // Build complete deck A stream [0 .. outgoing_end], stretching only the tempo-ramp/overlap span.
     let mut lead_frames = frame_of(plan.start_time);
+    let a_end_frame = (a_needed_end + rate as usize).min(a_total_frames);
     let a_deck: Vec<f32> = if (plan.outgoing_rate - 1.0).abs() > 1e-6 {
-        let (ramp_from, ramp_dur) = plan
-            .tempo_ramp
-            .map_or((plan.start_time, 0.0), |(from, to)| {
-                (from, (to - from).max(0.0))
-            });
+        let ramp_from = plan.tempo_ramp.map_or(plan.start_time, |(from, _)| from);
         let split_frame = frame_of(ramp_from).min(a_total_frames);
-        let stretch_end_frame = (a_needed_end + rate as usize).min(a_total_frames);
-        let mut processor = AutoMixStretch::new(channels as u16, rate, plan.outgoing_rate)
-            .ramping((ramp_dur * f64::from(rate)) as usize);
-        let mut out = Vec::with_capacity((stretch_end_frame + 4096) * channels);
-        out.extend_from_slice(&sources.a_pcm[0..split_frame * channels]);
-        let mut source_samples = split_frame * channels;
-        let fade_at_sample = frame_of(plan.start_time) * channels;
-        for chunk in sources.a_pcm[split_frame * channels..stretch_end_frame * channels]
-            .chunks(512 * channels)
-        {
-            source_samples += processor.process(chunk, &mut out) as usize;
-            if source_samples < fade_at_sample {
-                lead_frames = out.len() / channels;
-            }
+        let stretched = stretches.outgoing(sources, &plan, split_frame, a_end_frame);
+        if let Some(frames) = stretched.lead_frames {
+            lead_frames = split_frame + frames;
         }
-        processor.flush(&mut out);
-        out
+        [&sources.a_pcm[..split_frame * channels], &stretched.pcm].concat()
     } else {
-        let end_sample = (a_needed_end + rate as usize).min(a_total_frames) * channels;
-        sources.a_pcm[0..end_sample].to_vec()
+        sources.a_pcm[..a_end_frame * channels].to_vec()
     };
 
     // Build complete deck B stream [incoming_start .. end], stretching only the overlap entry span.
-    let b_deck: Vec<f32> = if (plan.incoming_rate - 1.0).abs() > 1e-6 {
-        let frames = (plan.incoming_span() * f64::from(rate)) as usize;
-        let mut processor =
-            AutoMixStretch::entry(channels as u16, rate, plan.incoming_rate, frames);
-        let mut out = Vec::with_capacity((b_total_frames - b_from_frame + 4096) * channels);
-        let mut retired = false;
-        for chunk in
-            sources.b_pcm[b_from_frame * channels..b_total_frames * channels].chunks(512 * channels)
-        {
-            if retired {
-                out.extend_from_slice(chunk);
-            } else if processor.settled() {
-                processor.retire(chunk, &mut out);
-                retired = true;
-            } else {
-                processor.process(chunk, &mut out);
-            }
-        }
-        if !retired {
-            processor.flush(&mut out);
-        }
-        out
-    } else {
-        sources.b_pcm[b_from_frame * channels..b_total_frames * channels].to_vec()
-    };
+    let b_deck = incoming_deck(sources, &plan, b_from_frame, b_total_frames, stretches);
 
     let b_deck_frames = b_deck.len() / channels;
     let tail_frames = b_deck_frames.saturating_sub(fade_frames);
@@ -1462,14 +1524,13 @@ pub fn render_full_mix(
         fade_frames,
         tail_frames,
         params,
-        true,
+        false,
     );
 
     if !mix_res.pcm.iter().all(|s| s.is_finite()) {
         bail!("non-finite samples encountered during full mix rendering");
     }
 
-    let pcm_sha256 = sha256_f32_hex(&mix_res.pcm);
     Ok(FullMixRender {
         total_frames: mix_res.rendered_frames,
         pcm: mix_res.pcm,
@@ -1479,7 +1540,6 @@ pub fn render_full_mix(
         fade_frames,
         tail_frames,
         limiter_max_reduction_db: mix_res.limiter_max_reduction_db,
-        pcm_sha256,
         plan_snapshot: plan,
     })
 }
@@ -2057,4 +2117,69 @@ pub fn write_wav_16bit(path: &Path, samples: &[f32], rate: u32, channels: usize)
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::patchouli::corpus::build_pilot_corpus;
+    use crate::reimu::types::AutoMixConfig;
+    use crate::yukari::plan::plan_for_pair;
+
+    #[test]
+    fn reused_stretches_render_the_same_audio() {
+        let native = &build_pilot_corpus(OutputFormat::default()).expect("pilot corpus")[0];
+        let plan = plan_for_pair(
+            &AutoMixConfig::default(),
+            &native.analysis_a,
+            &native.analysis_b,
+        );
+        assert!(plan.outgoing_rate != 1.0 && plan.incoming_rate != 1.0);
+        let shorter = CrossfadePlan {
+            duration: plan.duration - 2.0,
+            ..plan.clone()
+        };
+
+        for sample_rate in [44_100, 48_000] {
+            let format = OutputFormat {
+                sample_rate,
+                channels: 2,
+            };
+            let pair = &PreparedPairSources::from_raw_pcm_with_analyses(
+                "pair",
+                "stratum",
+                &native.a_pcm,
+                native.format.sample_rate,
+                native.format.channels,
+                native.source_a_hash.clone(),
+                native.analysis_a.clone(),
+                &native.b_pcm,
+                native.format.sample_rate,
+                native.format.channels,
+                native.source_b_hash.clone(),
+                native.analysis_b.clone(),
+                format,
+            )
+            .unwrap();
+
+            let mut shared = StretchCache::default();
+            for (plan, min_tail_seconds) in [(&shorter, 4.0), (&plan, 4.0), (&plan, 6.0)] {
+                let policy = ContextPolicy {
+                    min_tail_seconds,
+                    ..ContextPolicy::default()
+                };
+                let fresh = render_candidate(pair, plan, format, policy);
+                let reused = render_candidate_with(pair, plan, format, policy, &mut shared);
+                assert_eq!(fresh.status, RenderStatus::Ok);
+                assert_eq!(
+                    serde_json::to_string(&fresh.metrics).unwrap(),
+                    serde_json::to_string(&reused.metrics).unwrap()
+                );
+            }
+            let fresh = render_full_mix(pair, &plan, format, &mut StretchCache::default()).unwrap();
+            let reused = render_full_mix(pair, &plan, format, &mut shared).unwrap();
+            assert_eq!(fresh.pcm, reused.pcm);
+            assert_eq!(shared.0.len(), 4, "one stretch for each deck and length");
+        }
+    }
 }

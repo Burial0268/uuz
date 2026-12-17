@@ -53,7 +53,7 @@ Good to know:
 - `--snap` is skipped with a note if the track has no grid. `--snap downbeat` uses plain beats if the downbeat is unknown.
 - Out-of-range values are errors. Nothing is clamped silently.
 - `--planner` selects `uuz` (default), `ga`, `folia`, `splayer`, `melox`, `time` or `manual`. `--budget` sets how many candidates `uuz` and `ga` may render (default 8).
-- Expect seconds, not milliseconds. With two synthetic 96 s tracks on a 6-core Haswell virtual machine, planning at the default budget took about 4.5 s and analysis about 1 s. `--inspect` runs the same search, so it takes at least as long.
+- Expect seconds, not milliseconds. With two synthetic 120 s tracks on a 6-core Haswell virtual machine, a run at the default budget took 2 to 5 s. About 1 s of that was analysis. Plans that stretch a lot of audio take longest. `--inspect` runs the same search, so it takes at least as long.
 
 `youmu --help` lists every option.
 

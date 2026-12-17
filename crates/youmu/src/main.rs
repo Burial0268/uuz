@@ -18,7 +18,7 @@ use uuz::reimu::mixer::{BassSwap, ECHO_MAX_DELAY, EchoOut, FadeStyle};
 use uuz::reimu::resample::decode_audio_file;
 use uuz::reimu::{
     ANALYSIS_VERSION, AutoMixConfig, ContextPolicy, CrossfadeCurve, OutputFormat,
-    PreparedPairSources, RenderStatus, render_candidate, render_full_mix, write_wav_16bit,
+    PreparedPairSources, RenderStatus, render_candidate_with, render_full_mix, write_wav_16bit,
 };
 use uuz::sakuya::beat_plan::downbeats;
 use uuz::sakuya::tempo::RATE_RANGE;
@@ -1079,9 +1079,16 @@ fn main() -> Result<()> {
         target_total_seconds: None,
         render_isolated_decks: true,
         keep_pcm: !cli.full_mix,
+        hash_pcm: false,
     };
     let t_ren = Instant::now();
-    let audit = render_candidate(&pair, &final_plan, format, audit_policy);
+    let audit = render_candidate_with(
+        &pair,
+        &final_plan,
+        format,
+        audit_policy,
+        &mut fw.render_cache.stretches,
+    );
     if let RenderStatus::Failed(reason) = &audit.status {
         bail!("render failed: {reason}");
     }
@@ -1093,7 +1100,7 @@ fn main() -> Result<()> {
     }
 
     let (out_secs, wav_sha, mode_label, limiter_db) = if cli.full_mix {
-        let full = render_full_mix(&pair, &final_plan, format)?;
+        let full = render_full_mix(&pair, &final_plan, format, &mut fw.render_cache.stretches)?;
         let sha = write_wav_16bit(&cli.out_wav, &full.pcm, full.sample_rate, full.channels)?;
         let secs = full.total_frames as f64 / f64::from(full.sample_rate);
         (secs, sha, "FULL MIX", full.limiter_max_reduction_db)
@@ -1309,7 +1316,8 @@ mod tests {
         assert!(plan.bass_swap.is_some());
         assert!((plan.incoming_gain_adjustment - 1.0).abs() < 1e-6);
 
-        let full = render_full_mix(pair, &plan, format).expect("full mix render succeeds");
+        let full = render_full_mix(pair, &plan, format, &mut Default::default())
+            .expect("full mix render succeeds");
         let total_s = full.total_frames as f64 / f64::from(format.sample_rate);
         let expected_s =
             plan.start_time + (f64::from(pair.analysis_b.duration) - plan.incoming_start);

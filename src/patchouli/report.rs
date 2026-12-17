@@ -630,6 +630,7 @@ pub fn generate_blind_listening_package(
             target_total_seconds: Some(common_total_s),
             render_isolated_decks: false,
             keep_pcm: true,
+            ..ContextPolicy::default()
         };
 
         // Render each unique arm WAV once with blinded clip ID.

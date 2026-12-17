@@ -7,7 +7,9 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use uuz_saa::TrackAnalysis;
 
-use crate::reimu::renderer::{ANALYSIS_VERSION, OutputFormat, RenderMetrics, RenderStatus};
+use crate::reimu::renderer::{
+    ANALYSIS_VERSION, OutputFormat, RenderMetrics, RenderStatus, StretchCache,
+};
 use crate::yukari::genome::CanonicalKey;
 
 // ─── Content-Addressed Render Cache ──────────────────────────────────
@@ -33,6 +35,7 @@ pub struct CachedRenderEntry {
 #[derive(Default)]
 pub struct RenderCache {
     entries: HashMap<RenderCacheKey, CachedRenderEntry>,
+    pub stretches: StretchCache,
     pub hits: usize,
     pub misses: usize,
     pub renderer_invocations: usize,

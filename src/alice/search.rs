@@ -11,7 +11,7 @@ use super::fitness::{FITNESS_VERSION, ProxyWeights, evaluate_proxy_fitness};
 use crate::patchouli::cache::{CachedRenderEntry, RenderCache, RenderCacheKey};
 use crate::reimu::renderer::{
     ANALYSIS_VERSION, ContextPolicy, OutputFormat, PreparedPairSources, RENDERER_VERSION,
-    RenderMetrics, RenderStatus, render_candidate,
+    RenderMetrics, RenderStatus, render_candidate_with,
 };
 use crate::yukari::genome::{
     BassSwapChoice, BeatMixBars, BlendDuration, CanonicalKey, DecodedCandidate, HandoffSlot,
@@ -293,7 +293,13 @@ impl<'a> BudgetedEvaluator<'a> {
             };
         }
         self.cache_misses += 1;
-        let rendered = render_candidate(self.sources, plan, self.format, self.policy);
+        let rendered = render_candidate_with(
+            self.sources,
+            plan,
+            self.format,
+            self.policy,
+            &mut self.cache.stretches,
+        );
         let breakdown = evaluate_proxy_fitness(
             &rendered.plan_snapshot,
             pair_score,
